@@ -14,6 +14,7 @@ use App\Support\Projects\ProjectNetwork;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
@@ -120,20 +121,59 @@ final class AppScaling
         return is_string($stopped) && $stopped === AppNodes::liveJob($machine, $app)?->id;
     }
 
-    /** Notes the app as stopped by hand (at its live release), or started again. */
+    /**
+     * Notes the app as stopped by hand (at its live release), or started
+     * again. Only the autoscaler reads it, so nothing is noted while the
+     * scaling gate is unset or the app isn't scaled; a note left from
+     * before is still cleared when it starts.
+     */
     public static function markStopped(Machine $machine, string $app, bool $stopped): void
     {
-        $settings = $machine->app_settings ?? [];
-        $release = $stopped ? AppNodes::liveJob($machine, $app)?->id : null;
-        if (($settings[$app]['stopped'] ?? null) === $release) {
+        $noted = isset($machine->app_settings[$app]['stopped']);
+        $scaled = filled(config('daemon.scaling_since')) && self::setting($machine, $app)['mode'] !== 'off';
+        if (! $noted && (! $stopped || ! $scaled)) {
             return;
         }
-        if ($release === null) {
-            unset($settings[$app]['stopped']);
-        } else {
-            $settings[$app] = [...($settings[$app] ?? []), 'stopped' => $release];
+        $release = $stopped && $scaled ? AppNodes::liveJob($machine, $app)?->id : null;
+        self::changeSettings($machine, $app, function (array $settings) use ($release) {
+            if ($release !== null && in_array($settings['scaling']['mode'] ?? null, ['manual', 'auto'], true)) {
+                return [...$settings, 'stopped' => $release];
+            }
+            unset($settings['stopped']);
+
+            return $settings;
+        });
+    }
+
+    /**
+     * Changes one app's settings (machines.app_settings[<app>]), read again
+     * under a lock on the machine's row and written back with only that
+     * app's entry changed, so a save made since `$machine` was read is
+     * kept. `$machine` is given what was written.
+     *
+     * @param  callable(array<string, mixed>): array<string, mixed>  $change
+     */
+    public static function changeSettings(Machine $machine, string $app, callable $change): void
+    {
+        $written = DB::transaction(function () use ($machine, $app, $change) {
+            $row = Machine::query()->whereKey($machine->id)->lockForUpdate()->first(['id', 'app_settings']);
+            if ($row === null) {
+                return null;
+            }
+            $settings = $row->app_settings ?? [];
+            $before = is_array($settings[$app] ?? null) ? $settings[$app] : [];
+            $after = $change($before);
+            if ($after === $before) {
+                return $settings;
+            }
+            $settings[$app] = $after;
+            $row->forceFill(['app_settings' => $settings])->save();
+
+            return $settings;
+        });
+        if ($written !== null) {
+            $machine->forceFill(['app_settings' => $written])->syncOriginalAttribute('app_settings');
         }
-        $machine->forceFill(['app_settings' => $settings])->save();
     }
 
     /** A change being made, here or on another machine. */
@@ -305,9 +345,13 @@ final class AppScaling
      * come off other machines first, the one running most, then its own
      * (never below 1). A machine that hasn't the memory gets none.
      *
-     * @return array{here: int, nodes: array<int, int>, total: int}
+     * For the autoscaler (`$auto`), a machine whose copies failed gets none
+     * while they wait to be started again, or once they were started too
+     * often (Autoscaler::waiting()): those machines are listed in `waiting`.
+     *
+     * @return array{here: int, nodes: array<int, int>, total: int, waiting: list<string>}
      */
-    public static function plan(Machine $machine, string $app, int $to): array
+    public static function plan(Machine $machine, string $app, int $to, bool $auto = false): array
     {
         $setting = self::setting($machine, $app);
         $keys = self::containers($machine, $app);
@@ -317,9 +361,18 @@ final class AppScaling
         // Memory not reported counts as none.
         $room = ['here' => self::fits($machine, $app, $keys) ?? 0];
         $usable = AppNodes::candidates($machine, $app)->keyBy('id');
+        // Copies on a machine that was lost may still run there, but they're
+        // replaced or stopped before any start: their memory is free.
+        $held = [];
+        $backingOff = [];
         foreach (AppNodes::rows($machine, $app) as $row) {
             $nodes[$row->node_machine_id] = in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
+            $held[$row->node_machine_id] = $row->state === 'lost' ? (int) $row->replicas * $per : 0;
+            if ($auto && Autoscaler::waiting($machine, $app, $row)) {
+                $backingOff[$row->node_machine_id] = true;
+            }
         }
+        $waiting = [];
         $clashes = AppNodes::clashing($usable->only($setting['nodes'])->values(), $app, $machine);
         foreach ($setting['nodes'] as $id) {
             $node = $usable->get($id);
@@ -327,8 +380,14 @@ final class AppScaling
                 continue;
             }
             $nodes[$id] ??= 0;
+            if (isset($backingOff[$id])) {
+                $room[$id] = 0;
+                $waiting[] = $node->name;
+
+                continue;
+            }
             $spare = self::spareMb($node);
-            $room[$id] = $spare === null ? 0 : max(0, intdiv($spare, $per));
+            $room[$id] = $spare === null ? 0 : max(0, intdiv($spare + ($held[$id] ?? 0), $per));
         }
         // Machines no longer chosen (or gone) give their copies up.
         foreach (array_keys($nodes) as $id) {
@@ -359,7 +418,7 @@ final class AppScaling
             }
         }
 
-        return ['here' => $here, 'nodes' => $nodes, 'total' => $here + array_sum($nodes)];
+        return ['here' => $here, 'nodes' => $nodes, 'total' => $here + array_sum($nodes), 'waiting' => $waiting];
     }
 
     /**
@@ -440,14 +499,16 @@ final class AppScaling
             app(AppNodes::class)->forget($machine, $app, $user);
         }
         AppScalingEvent::query()->where('machine_id', $machine->id)->where('service', $app)->delete();
-        $settings = $machine->app_settings ?? [];
-        if (! isset($settings[$app]['scaling'])) {
-            return false;
-        }
-        unset($settings[$app]['scaling']);
-        $machine->forceFill(['app_settings' => $settings])->save();
+        $scaled = false;
+        // A note that it was stopped by hand goes too.
+        self::changeSettings($machine, $app, function (array $settings) use (&$scaled) {
+            $scaled = isset($settings['scaling']);
+            unset($settings['scaling'], $settings['stopped']);
 
-        return true;
+            return $settings;
+        });
+
+        return $scaled;
     }
 
     /**
@@ -462,9 +523,11 @@ final class AppScaling
         if ($user !== null && AppNodes::rows($machine, $app)->isNotEmpty()) {
             app(AppNodes::class)->forget($machine, $app, $user, tellEntry: false);
         }
-        $settings = $machine->app_settings ?? [];
-        unset($settings[$app]['scaling']);
-        $machine->forceFill(['app_settings' => $settings])->save();
+        self::changeSettings($machine, $app, function (array $settings) {
+            unset($settings['scaling'], $settings['stopped']);
+
+            return $settings;
+        });
         $total = self::running($machine, $app);
         self::record($machine, $app, 'refused', $total, $total, ScalingReason::of('Scaling was turned off: :machine no longer runs any container of :app. Deploy it again to scale it.', ['machine' => $machine->name, 'app' => $app]));
     }
@@ -559,7 +622,7 @@ final class AppScaling
         // that start come first; where others go at the same time (they
         // move to other machines), those go once the new ones serve.
         $reason = is_string($reason) ? ScalingReason::of($reason) : $reason;
-        $plan = self::plan($machine, $app, $to);
+        $plan = self::plan($machine, $app, $to, $auto);
         $nodes = app(AppNodes::class);
         $rows = AppNodes::rows($machine, $app)->keyBy('node_machine_id');
         $have = fn (int $id) => ($row = $rows->get($id)) === null || in_array($row->state, ['failed', 'lost'], true) ? 0 : (int) $row->replicas;
@@ -572,6 +635,7 @@ final class AppScaling
         /** @var list<array{machine: string, error: string}> $failed */
         $failed = [];
         $later = 0;
+        $retried = [];
         if ($plan['here'] !== self::running($machine, $app)) {
             $first = $this->queue->queue($machine, $user, 'scale', [
                 'type' => 'scale',
@@ -609,6 +673,11 @@ final class AppScaling
             if ($job !== null) {
                 $first ??= $job;
                 $where[] = ScalingReason::of(':count on :machine.', ['count' => $count, 'machine' => $node->name]);
+                // Copies that failed there, started again: it counts as a
+                // start there, as Autoscaler::nodeRepair()'s do.
+                if ($auto && $rows->get($id)?->state === 'failed') {
+                    $retried[] = $id;
+                }
             }
         }
         if ($first === null && $failed !== [] && $later === 0) {
@@ -622,6 +691,9 @@ final class AppScaling
         }
         if ($plan['total'] !== $to) {
             $reason = $reason->then('Only :count fit in the machines’ memory.', ['count' => $plan['total']]);
+        }
+        if ($retried !== []) {
+            $metrics = [...($metrics ?? []), 'retried' => $retried];
         }
         self::record($machine, $app, $action, $from, $plan['total'], $reason, $metrics, $first, $auto ? null : $user);
 

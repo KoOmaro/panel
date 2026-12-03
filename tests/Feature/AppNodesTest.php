@@ -2,6 +2,7 @@
 
 use App\Actions\Machines\MoveMachines;
 use App\Enums\Plan;
+use App\Jobs\FinishAppCopiesStep;
 use App\Mcp\Tools\ServiceTools;
 use App\Models\Activity;
 use App\Models\AppRemote;
@@ -17,11 +18,15 @@ use App\Support\DaemonJobQueue;
 use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\Autoscaler;
+use App\Support\Deploys\DeployOnPush;
+use App\Support\Projects\ProjectLinks;
 use App\Support\Projects\ProjectNetwork;
 use Illuminate\Http\Client\Request as GatewayRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 const NODES_COMMIT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -1119,6 +1124,12 @@ test('a machine marked lost that reports again gets its copies back, by hand or 
     expect(nodeCommands('deploy'))->toBe([]);
 
     $b->forceFill(['last_seen_at' => now()])->save();
+    // On auto, web's one copy at 150% of its CPU: three would do.
+    $samples = [];
+    for ($ago = 0; $ago <= 120; $ago += 15) {
+        $samples[] = ['machine_id' => $web->id, 'service' => 'docker:web000000001', 'ts' => now()->getTimestamp() - $ago, 'cpu' => 37.5];
+    }
+    ServiceSample::query()->insert($samples);
     app(Autoscaler::class)->run();
     $deploy = collect(nodeCommands('deploy'))->last();
     expect($deploy['machine'])->toBe($b->uid)
@@ -1173,31 +1184,42 @@ test('copies that stop on a machine that keeps reporting are started again there
         ->and($decision['reason']->english())->toBe('Holding steady: copies on worker-b stopped again after being started 3 times in 30 minutes. Check the app’s logs there.');
 });
 
-test('when most machines go quiet at once it’s the panel that’s late: nothing is marked lost', function (string $how) {
-    ['web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+test('when the panel hears from no machine it’s the one that’s late: nothing is marked lost until every machine had time to report again', function () {
+    ['web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
     servingRow($web, $b, $live);
-    if ($how === 'none reports') {
-        Machine::query()->update(['last_seen_at' => now()->subMinutes(5)]);
-    } else {
-        // Seven reported in the last hour; five of them went quiet together.
-        foreach (range(1, 4) as $n) {
-            Machine::factory()->create()->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
-        }
-        $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
-    }
+    Machine::query()->update(['last_seen_at' => now()->subMinutes(5)]);
 
     expect(app(AppNodes::class)->checkNodes())->toBe(0)
         ->and(remoteRow($b)->only(['state', 'ports']))->toBe(['state' => 'serving', 'ports' => [23001]])
         ->and(nodeCommands('upstreams'))->toBe([])
         ->and(AppScalingEvent::query()->latest('id')->first()->reason)
-        ->toBe('Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
+        ->toBe('Holding steady: the panel went a while without hearing from any machine, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
 
-    // Once the others report again, the one still quiet is lost.
-    Machine::query()->whereKeyNot($b->id)->update(['last_seen_at' => now()]);
-    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    // Reports get through again: b still gets LOST_AFTER to be heard.
+    $web->forceFill(['last_seen_at' => now()])->save();
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $this->travel(AppNodes::LOST_AFTER + 1)->seconds();
+    $web->forceFill(['last_seen_at' => now()])->save();
     expect(app(AppNodes::class)->checkNodes())->toBe(1)
         ->and(remoteRow($b)->state)->toBe('lost');
-})->with(['none reports', 'most went quiet']);
+});
+
+test('a small install that really loses most of its machines isn’t held: other workspaces’ machines don’t count either', function () {
+    ['web' => $web, 'b' => $b, 'c' => $c, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    servingRow($web, $c, $live, [24001]);
+    // Two of three went quiet, and so did every machine of another workspace.
+    $b->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    $c->forceFill(['last_seen_at' => now()->subMinutes(5)])->save();
+    foreach (range(1, 6) as $n) {
+        Machine::factory()->create()->forceFill(['uid' => (string) Str::uuid(), 'last_seen_at' => now()->subMinutes(5)])->save();
+    }
+
+    expect(app(AppNodes::class)->checkNodes())->toBe(2)
+        ->and(remoteRow($b)->state)->toBe('lost')
+        ->and(remoteRow($c)->state)->toBe('lost');
+});
 
 /** A deploy on the app's machine that made `container`. */
 function entryDeploy(Machine $web, string $commit, string $container, array $env, int $minutesAgo, ?string $commandCommit = null): DaemonJob
@@ -1353,3 +1375,364 @@ test('a machine that moves sends its copies’ jobs only once the move is commit
     expect(nodeCommands('upstreams'))->toHaveCount(1)
         ->and(remoteRow($b)->state)->toBe('removing');
 });
+
+test('stopping or starting the app keeps a settings save made meanwhile, and notes nothing while it isn’t scaled', function () {
+    ['workspace' => $workspace, 'web' => $web, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id]);
+    $service = $web->fresh()->inventory['services'][0];
+    $nodes = app(AppNodes::class);
+
+    // The machine as the request read it, then a save of other settings lands.
+    $stale = $web->fresh();
+    $saved = Machine::query()->find($web->id);
+    $settings = $saved->app_settings;
+    $settings['shop']['limits']['memory_mb'] = 1024;
+    $settings['blog'] = ['limits' => ['cpus' => 2.0]];
+    $saved->forceFill(['app_settings' => $settings])->save();
+
+    $nodes->serviceAction($stale, $service, 'stop', $workspace->owner);
+    $after = $web->fresh()->app_settings;
+    expect($after['shop']['stopped'])->toBe($live->id)
+        ->and($after['shop']['limits']['memory_mb'])->toBe(1024)
+        ->and($after['blog'])->toEqual(['limits' => ['cpus' => 2.0]])
+        ->and($stale->isDirty('app_settings'))->toBeFalse();
+
+    // Started again from the same stale machine: only the note goes.
+    $stale = Machine::query()->find($web->id);
+    $saved = Machine::query()->find($web->id);
+    $settings = $saved->app_settings;
+    $settings['shop']['limits']['memory_mb'] = 2048;
+    $saved->forceFill(['app_settings' => $settings])->save();
+    $nodes->serviceAction($stale, $service, 'start', $workspace->owner);
+    expect($web->fresh()->app_settings['shop'])->not->toHaveKey('stopped')
+        ->and($web->fresh()->app_settings['shop']['limits']['memory_mb'])->toBe(2048);
+
+    // Not scaled, or scaling not released yet: stopping writes nothing.
+    scaleShop($web, ['mode' => 'off']);
+    $before = $web->fresh()->app_settings;
+    $nodes->serviceAction($web->fresh(), $service, 'stop', $workspace->owner);
+    expect($web->fresh()->app_settings)->toBe($before);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id]);
+    config()->set('daemon.scaling_since', null);
+    $before = $web->fresh()->app_settings;
+    DB::enableQueryLog();
+    $nodes->serviceAction($web->fresh(), $service, 'stop', $workspace->owner);
+    $writes = collect(DB::getQueryLog())->filter(fn (array $q) => str_starts_with($q['query'], 'update "machines"'));
+    DB::disableQueryLog();
+    expect($web->fresh()->app_settings)->toBe($before)
+        ->and($writes)->toBeEmpty();
+});
+
+test('removing the app clears the note that it was stopped by hand', function () {
+    ['workspace' => $workspace, 'web' => $web, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 2, 'user_id' => $workspace->owner_id]);
+    app(AppNodes::class)->serviceAction($web->fresh(), $web->fresh()->inventory['services'][0], 'stop', $workspace->owner);
+    expect($web->fresh()->app_settings['shop']['stopped'])->toBe($live->id);
+
+    $job = app(DaemonJobQueue::class)->queue($web->fresh(), $workspace->owner, 'service_remove', ['type' => 'service_remove', 'service' => 'docker:web000000001', 'delete_data' => false, 'delete_adopted_volumes' => false], 'docker:web000000001');
+    $this->postJson('/api/gateway/machines/'.$web->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $job->id, 'state' => 'succeeded', 'log' => ['ok'], 'result' => []]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+
+    expect($web->fresh()->app_settings['shop'])->not->toHaveKeys(['stopped', 'scaling'])
+        ->and($web->fresh()->app_settings['shop']['limits'])->toEqual(['cpus' => 1.0, 'memory_mb' => 512]);
+});
+
+test('a copies step that throws never stops what follows a finished deploy', function () {
+    ['workspace' => $workspace, 'web' => $web] = nodesSetup();
+    $calls = (object) ['copies' => 0, 'release' => 0];
+    app()->instance(AppNodes::class, new class($calls)
+    {
+        public function __construct(private object $calls) {}
+
+        public function jobFinished(): void
+        {
+            $this->calls->copies++;
+            throw new RuntimeException('copies broke');
+        }
+    });
+    app()->instance(DeployOnPush::class, new class($calls)
+    {
+        public function __construct(private object $calls) {}
+
+        public function release(): null
+        {
+            $this->calls->release++;
+
+            return null;
+        }
+    });
+    $this->mock(ProjectLinks::class, fn ($mock) => $mock->shouldReceive('deployFinished')->once());
+    $job = DaemonJob::query()->create([
+        'id' => (string) Str::uuid(), 'machine_id' => $web->id, 'user_id' => $workspace->owner_id, 'kind' => 'deploy', 'service' => 'shop', 'state' => 'running', 'log' => [],
+        'command' => ['job' => DaemonJob::query()->where('machine_id', $web->id)->oldest()->first()->command['job']],
+    ]);
+
+    $this->withoutDefer()->postJson('/api/gateway/machines/'.$web->uid.'/ingest', [
+        'envelopes' => [['v' => 1, 'kind' => 'job_update', 'payload' => ['job_id' => $job->id, 'state' => 'succeeded', 'log' => ['ok'], 'result' => ['commit' => NODES_NEXT]]]],
+    ], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+    expect($job->fresh()->state)->toBe('succeeded')
+        ->and($calls->copies)->toBe(1)
+        ->and($calls->release)->toBe(1);
+});
+
+test('a finished job never waits long on an app’s lock: the step goes to the queue', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b] = nodesSetup();
+    $nodes = app(AppNodes::class);
+    $nodes->setTarget($web, 'shop', $b, 1, $workspace->owner);
+    Queue::fake();
+    $held = Cache::lock('app-nodes:'.$web->id.':shop', 60);
+    expect($held->get())->toBeTrue();
+
+    $started = microtime(true);
+    $job = finishNodeJob($b, 'deploy', ['commit' => NODES_COMMIT, 'port' => 23001, 'copies' => [], 'replicas' => 1]);
+    expect(microtime(true) - $started)->toBeLessThan(AppNodes::INGEST_WAIT + 1.5)
+        ->and(remoteRow($b)->state)->toBe('starting');
+    $queued = null;
+    Queue::assertPushed(FinishAppCopiesStep::class, function (FinishAppCopiesStep $step) use ($job, $web, &$queued) {
+        $queued = $step;
+
+        return $step->jobId === $job->id && $step->entryId === $web->id && $step->app === 'shop';
+    });
+
+    // The queue takes it once the lock is free.
+    $held->release();
+    $queued->handle($nodes);
+    expect(remoteRow($b)->state)->toBe('exposing');
+});
+
+test('copies that failed on a machine still picked are started again, waiting longer each time, then it holds', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 3, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002])->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'failed_at' => now(), 'error' => 'wg not found'])->save();
+    $reporting = function () use ($web, $b) {
+        Machine::query()->whereKey([$web->id, $b->id])->update(['last_seen_at' => now()]);
+    };
+
+    // Just failed: it waits a minute.
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('deploy'))->toBe([]);
+    $this->travel(61)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    $deploy = collect(nodeCommands('deploy'))->last();
+    expect($deploy['machine'])->toBe($b->uid)
+        ->and($deploy['job'])->toMatchArray(['elsewhere' => true, 'replicas' => 2])
+        ->and(remoteRow($b)->state)->toBe('starting')
+        ->and(AppScalingEvent::query()->latest('id')->first()->only(['action', 'from_replicas', 'to_replicas', 'reason']))
+        ->toBe(['action' => 'up', 'from_replicas' => 1, 'to_replicas' => 3, 'reason' => 'Copies on worker-b failed: starting them there again.']);
+
+    // It fails again: two minutes this time.
+    finishNodeJob($b, 'deploy', state: 'failed', error: ['message' => 'image pull failed']);
+    expect(remoteRow($b)->state)->toBe('failed');
+    $this->travel(61)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('deploy'))->toHaveCount(1);
+    $this->travel(60)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('deploy'))->toHaveCount(2);
+
+    // After three starts in half an hour it holds, and says so.
+    finishNodeJob($b, 'deploy', state: 'failed', error: ['message' => 'image pull failed']);
+    $this->travel(5)->minutes();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('deploy'))->toHaveCount(3);
+    finishNodeJob($b, 'deploy', state: 'failed', error: ['message' => 'image pull failed']);
+    $this->travel(10)->minutes();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('deploy'))->toHaveCount(3)
+        ->and(AppScalingEvent::query()->latest('id')->first()->only(['action', 'reason']))
+        ->toBe(['action' => 'hold', 'reason' => 'Holding steady: copies on worker-b failed again after being started 3 times in 30 minutes. Check the failed jobs and the app’s logs there.']);
+});
+
+test('a lost machine that reports again when the app isn’t short has its copies there stopped, and its memory counts as free meanwhile', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    $web->forceFill(['inventory_scanned_at' => now()])->save();
+    scaleShop($web, ['mode' => 'manual', 'replicas' => 1, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002])->forceFill(['state' => 'lost', 'ports' => [], 'proxy_owed' => false, 'job_id' => null, 'failed_at' => now()->subMinutes(5)])->save();
+
+    // b's two lost copies hold most of what it has: they count as free.
+    $web->forceFill(['memory_used_mb' => 3700])->save();
+    $b->forceFill(['memory_used_mb' => 14600])->save();
+    expect(AppScaling::plan($web->fresh(), 'shop', 3)['nodes'][$b->id])->toBe(2);
+    AppRemote::query()->update(['state' => 'failed']);
+    expect(AppScaling::plan($web->fresh(), 'shop', 3)['nodes'][$b->id])->toBe(0);
+    AppRemote::query()->update(['state' => 'lost']);
+
+    // The app runs the one copy it should: b's are stopped, not started again.
+    app(Autoscaler::class)->run();
+    expect(nodeCommands('deploy'))->toBe([])
+        ->and(remoteRow($b)->state)->toBe('removing')
+        ->and(lastUpstreams())->toBe([])
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toBe('worker-b is reporting again, but shop has the copies it needs: its copies there are stopped.');
+    finishNodeJob($web, 'upstreams');
+    expect(remoteRow($b)->state)->toBe('stopping')
+        ->and(stoppedOn($b))->toBeTrue();
+    finishNodeJob($b, 'scale', ['replicas' => 0]);
+    expect(remoteRow($b))->toBeNull();
+});
+
+test('on auto, a machine back from being lost gets only the copies CPU needs', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    $web->forceFill(['inventory_scanned_at' => now()])->save();
+    scaleShop($web, ['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 60, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002, 23003])->forceFill(['state' => 'lost', 'ports' => [], 'proxy_owed' => false, 'job_id' => null, 'failed_at' => now()->subMinutes(5)])->save();
+    // web's one copy at 90% of its CPU: two copies would do, not six.
+    $samples = [];
+    for ($ago = 0; $ago <= 120; $ago += 15) {
+        $samples[] = ['machine_id' => $web->id, 'service' => 'docker:web000000001', 'ts' => now()->getTimestamp() - $ago, 'cpu' => 22.5];
+    }
+    ServiceSample::query()->insert($samples);
+
+    expect(app(Autoscaler::class)->decide($web->fresh(), 'shop'))->toMatchArray(['action' => 'up', 'from' => 1, 'to' => 2, 'metrics' => ['restart' => true, 'node' => $b->id, 'copies' => 1]]);
+    app(Autoscaler::class)->run();
+    expect(collect(nodeCommands('deploy'))->last())->toMatchArray(['machine' => $b->uid])
+        ->and(collect(nodeCommands('deploy'))->last()['job']['replicas'])->toBe(1);
+});
+
+test('a copy’s own page has no Scaling tab: it names the app and machine it’s a copy of', function () {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    servingRow($web, $b, $live, [23001, 23002]);
+    copiesOn($b);
+
+    $this->actingAs($workspace->owner)->get($workspace->url()."/machines/{$b->id}/services/app:shop")->assertOk()
+        ->assertInertia(fn ($page) => $page->where('deploy.copyOf', ['app' => 'shop', 'machineId' => $web->id, 'machine' => 'web-1']));
+    $this->actingAs($workspace->owner)->get($workspace->url()."/machines/{$web->id}/services/app:shop")->assertOk()
+        ->assertInertia(fn ($page) => $page->where('deploy.copyOf', null));
+});
+
+test('finished jobs find the copies waiting on them through an index', function () {
+    expect(collect(Schema::getIndexes('app_remotes'))->contains(fn (array $index) => $index['columns'] === ['job_id']))->toBeTrue();
+});
+
+test('on auto, a scale up starts no copies on a machine whose copies failed until its wait is over, and counts it as a start there', function (array $scaling, float $cpu) {
+    ['workspace' => $workspace, 'web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    liveContainer($web);
+    // web has no room: only b could take copies.
+    $web->forceFill(['inventory_scanned_at' => now(), 'memory_used_mb' => 3600])->save();
+    scaleShop($web, [...$scaling, 'user_id' => $workspace->owner_id, 'nodes' => [$b->id]]);
+    servingRow($web, $b, $live, [23001, 23002])->forceFill(['state' => 'failed', 'replicas' => 0, 'ports' => [], 'failed_at' => now(), 'error' => 'wg not found'])->save();
+    $reporting = function () use ($web, $b, $cpu) {
+        Machine::query()->whereKey([$web->id, $b->id])->update(['last_seen_at' => now()]);
+        $samples = [];
+        for ($ago = 0; $ago <= 120; $ago += 15) {
+            $samples[] = ['machine_id' => $web->id, 'service' => 'docker:web000000001', 'ts' => now()->getTimestamp() - $ago, 'cpu' => $cpu];
+        }
+        ServiceSample::query()->insert($samples);
+    };
+    $onB = fn () => collect(nodeCommands('deploy'))->where('machine', $b->uid)->count();
+    $reporting();
+
+    // Just failed: nothing starts there for a minute.
+    app(Autoscaler::class)->run();
+    expect($onB())->toBe(0)
+        ->and(AppScalingEvent::query()->latest('id')->first()->only(['action', 'reason']))
+        ->toMatchArray(['action' => 'hold'])
+        ->and(AppScalingEvent::query()->latest('id')->first()->reason)->toEndWith('Holding steady: copies on worker-b failed, so it waits before starting more there.');
+
+    $this->travel(61)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect($onB())->toBe(1)
+        ->and(remoteRow($b)->state)->toBe('starting');
+
+    // That start counts: after failing again it waits two minutes, not one.
+    finishNodeJob($b, 'deploy', state: 'failed', error: ['message' => 'image pull failed']);
+    $this->travel(61)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect($onB())->toBe(1);
+    $this->travel(60)->seconds();
+    $reporting();
+    app(Autoscaler::class)->run();
+    expect($onB())->toBe(2);
+})->with([
+    'below its minimum' => [['mode' => 'auto', 'min' => 3, 'max' => 6, 'cpu_target' => 60], 15.0],
+    'over its CPU target' => [['mode' => 'auto', 'min' => 1, 'max' => 6, 'cpu_target' => 60], 37.5],
+]);
+
+/** A report from the machine, through the gateway. */
+function reportIn(Machine $machine): void
+{
+    test()->postJson('/api/gateway/machines/'.$machine->uid.'/ingest', ['envelopes' => [['v' => 1, 'kind' => 'heartbeat', 'payload' => ['daemon_version' => $machine->daemon_version]]]], ['X-Gateway-Secret' => 'test-gateway-secret'])->assertOk();
+}
+
+test('after the panel heard from no machine, every machine gets LOST_AFTER from when reports came back, not from the last check', function () {
+    ['web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    reportIn($web);
+    reportIn($b);
+    app(AppNodes::class)->checkNodes();
+    // Nothing gets through for five minutes, while the checks run every minute.
+    foreach (range(1, 5) as $minute) {
+        $this->travel(60)->seconds();
+        expect(app(AppNodes::class)->checkNodes())->toBe(0);
+    }
+    // Reports come back just before a check; b is still reconnecting.
+    $this->travel(59)->seconds();
+    reportIn($web);
+    $this->travel(1)->seconds();
+    $reporting = function (int $seconds) use ($web) {
+        for ($s = 0; $s < $seconds; $s += 30) {
+            $this->travel(min(30, $seconds - $s))->seconds();
+            reportIn($web);
+        }
+    };
+
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $reporting(61);
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $reporting(60);
+    expect(app(AppNodes::class)->checkNodes())->toBe(1)
+        ->and(remoteRow($b)->state)->toBe('lost');
+});
+
+test('when the panel and its checks were down together, every machine gets LOST_AFTER once it’s back', function (bool $gateway) {
+    ['web' => $web, 'b' => $b, 'live' => $live] = nodesSetup();
+    servingRow($web, $b, $live);
+    reportIn($web);
+    reportIn($b);
+    app(AppNodes::class)->checkNodes();
+    $report = function () use ($web, $gateway) {
+        if ($gateway) {
+            reportIn($web);
+        } else {
+            // A report the gap went unnoticed by: only the checks' own gap shows it.
+            $web->forceFill(['last_seen_at' => now()])->save();
+        }
+    };
+    $reporting = function (int $seconds) use ($report) {
+        for ($s = 0; $s < $seconds; $s += 30) {
+            $this->travel(min(30, $seconds - $s))->seconds();
+            $report();
+        }
+    };
+
+    // Five minutes with no reports and no checks; web is back first.
+    $this->travel(5)->minutes();
+    $report();
+    $this->travel(5)->seconds();
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $reporting(60);
+    expect(app(AppNodes::class)->checkNodes())->toBe(0)
+        ->and(remoteRow($b)->state)->toBe('serving');
+    $reporting(60);
+    expect(app(AppNodes::class)->checkNodes())->toBe(1)
+        ->and(remoteRow($b)->state)->toBe('lost');
+})->with([
+    'the first report after the gap' => [true],
+    'the gap in the checks alone' => [false],
+]);

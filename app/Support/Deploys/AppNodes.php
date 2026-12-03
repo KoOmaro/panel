@@ -2,6 +2,7 @@
 
 namespace App\Support\Deploys;
 
+use App\Jobs\FinishAppCopiesStep;
 use App\Models\AppRemote;
 use App\Models\DaemonJob;
 use App\Models\Machine;
@@ -11,6 +12,7 @@ use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\DaemonJobQueue;
 use App\Support\Projects\ProjectNetwork;
+use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
@@ -57,19 +59,25 @@ final class AppNodes
     public const int REPLACE_WITHIN = 1800;
 
     /**
-     * When the panel itself is late hearing from machines: if more than
-     * this share of the machines that reported in the last hour went quiet
-     * at once (with at least LATE_FLEET of them), nothing is marked lost.
+     * When the panel itself is late hearing from machines: no machine's
+     * report got through in this long (panelLate()).
      */
-    public const float LATE_SHARE = 0.5;
+    public const int INGEST_QUIET = 60;
 
-    public const int LATE_FLEET = 5;
+    /**
+     * How long the minute's checks may go without running before the gap
+     * counts as one in reports too: two runs missed, at least.
+     */
+    public const int CHECKS_QUIET = 150;
 
     /** Job kinds that change what runs of an app on a machine. */
     private const array GUARDED = ['deploy', 'release', 'rollback', 'scale', 'retire', 'upstreams', 'service_action', 'service_remove', 'service_repair', 'image_update', 'adopt'];
 
     /** Seconds a step waits for another one of the same app to let go. */
     public static int $lockWait = 30;
+
+    /** Seconds the gateway waits for it before the step goes to the queue. */
+    public const int INGEST_WAIT = 2;
 
     /** @var array<string, true> app locks this process holds */
     private static array $holding = [];
@@ -139,6 +147,22 @@ final class AppNodes
         ]);
 
         return is_string($line) ? $line : $app;
+    }
+
+    /**
+     * The app whose copies `$app` on `$machine` are, for its page: which
+     * machine runs it. Null when it's an app of its own there.
+     *
+     * @return array{app: string, machineId: int, machine: string}|null
+     */
+    public static function copyOf(Machine $machine, string $app): ?array
+    {
+        if (! filled(config('daemon.multi_server_since'))) {
+            return null;
+        }
+        $entry = AppRemote::query()->where('node_machine_id', $machine->id)->where('service', $app)->with('machine')->first()?->machine;
+
+        return $entry === null ? null : ['app' => $app, 'machineId' => $entry->id, 'machine' => $entry->name];
     }
 
     /** The project the app belongs to on its machine, which its copies elsewhere share a network with. */
@@ -502,16 +526,12 @@ final class AppNodes
 
     /**
      * A daemon job of a step finished: the rows waiting on it move on,
-     * each app's under its lock. One that can't be had in time is left to
-     * checkNodes(), which finds the step stuck.
+     * each app's under its lock. The gateway calls this as it takes the
+     * job's answer, so it waits only INGEST_WAIT for the lock; an app whose
+     * lock is held then goes to the queue (FinishAppCopiesStep).
      */
     public function jobFinished(DaemonJob $job): void
     {
-        $user = $job->user ?? $job->machine->workspace?->owner;
-        if ($user === null) {
-            return;
-        }
-
         /** @var array<string, array{0: Machine, 1: string}> $apps */
         $apps = [];
         // The app's own machine deployed, rolled back, or took a list.
@@ -522,17 +542,43 @@ final class AppNodes
         foreach (AppRemote::query()->where('job_id', $job->id)->with('machine')->get() as $row) {
             $apps[$row->machine_id.'|'.$row->service] ??= [$row->machine, $row->service];
         }
+        if ($apps === [] || $this->userFor($job) === null) {
+            return;
+        }
         foreach ($apps as [$entry, $app]) {
             try {
-                self::locked($entry, $app, fn () => $this->jobFinishedFor($job, $entry, $app, $user));
-            } catch (LockTimeoutException $e) {
-                report($e);
+                self::locked($entry, $app, fn () => $this->jobFinishedNow($job, $entry, $app), min(self::INGEST_WAIT, self::$lockWait));
+            } catch (LockTimeoutException) {
+                FinishAppCopiesStep::dispatch($job->id, $entry->id, $app);
             }
         }
     }
 
-    private function jobFinishedFor(DaemonJob $job, Machine $entry, string $app, User $user): void
+    /**
+     * jobFinished() for one app, waiting for its lock as long as any step
+     * does. One that can't be had in time is left to checkNodes(), which
+     * finds the step stuck.
+     */
+    public function jobFinishedFor(DaemonJob $job, Machine $entry, string $app): void
     {
+        try {
+            self::locked($entry, $app, fn () => $this->jobFinishedNow($job, $entry, $app));
+        } catch (LockTimeoutException $e) {
+            report($e);
+        }
+    }
+
+    private function userFor(DaemonJob $job): ?User
+    {
+        return $job->user ?? $job->machine->workspace?->owner;
+    }
+
+    private function jobFinishedNow(DaemonJob $job, Machine $entry, string $app): void
+    {
+        $user = $this->userFor($job);
+        if ($user === null) {
+            return;
+        }
         $own = $job->machine_id === $entry->id && $job->service === $app;
         if ($own && in_array($job->kind, ['deploy', 'rollback'], true) && $job->state === 'succeeded' && self::rows($entry, $app)->isNotEmpty()) {
             $this->roll($entry, $app, $user);
@@ -716,7 +762,7 @@ final class AppNodes
         }
         $rows = AppRemote::query()->whereNotIn('state', ['failed', 'lost'])->with(['machine.workspace.owner', 'node'])->get();
         if (self::panelLate()) {
-            $why = ScalingReason::of('Holding steady: most machines went quiet at once, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
+            $why = ScalingReason::of('Holding steady: the panel went a while without hearing from any machine, which points at the panel, not them. Their copies stay in the proxy until it hears from them again.');
             foreach ($rows->filter(fn (AppRemote $row) => ! $row->node->isReporting())->unique(fn (AppRemote $row) => $row->machine_id.'|'.$row->service) as $row) {
                 $total = AppScaling::total($row->machine, $row->service);
                 AppScaling::record($row->machine, $row->service, 'hold', $total, $total, $why);
@@ -753,24 +799,59 @@ final class AppNodes
     }
 
     /**
-     * Whether the panel is the one that's late: no machine reported in
-     * LOST_AFTER, or more than LATE_SHARE of those that reported in the
-     * last hour went quiet at once. Machines don't all stop together; the
-     * panel's own intake of their reports does.
+     * Whether the panel is the one that's late: it took no machine's report
+     * in INGEST_QUIET, or didn't within LOST_AFTER of reports coming back.
+     * Machines report every few seconds, so while any one gets through the
+     * panel's intake works, and a machine that's quiet then really is,
+     * however many others are. After a gap every machine gets LOST_AFTER
+     * from when reports came back (reported()) to be heard again before
+     * any is marked lost. A gap in these checks themselves (CHECKS_QUIET)
+     * counts as one too: the panel may have been down with them, and its
+     * first report back can hide that.
      */
     public static function panelLate(): bool
     {
-        $quietSince = now()->subSeconds(self::LOST_AFTER);
-        if (! Machine::query()->where('last_seen_at', '>=', $quietSince)->exists()) {
+        $now = now()->getTimestamp();
+        $checked = Cache::get('app-nodes:checked-at');
+        Cache::forever('app-nodes:checked-at', $now);
+        if (is_int($checked) && $now - $checked > self::CHECKS_QUIET) {
+            self::holdFromNow();
+        }
+        $newest = Machine::query()->whereNotNull('uid')->max('last_seen_at');
+        if ($newest === null || CarbonImmutable::parse($newest)->lt(now()->subSeconds(self::INGEST_QUIET))) {
+            self::holdFromNow();
+
             return true;
         }
-        $recent = Machine::query()->where('last_seen_at', '>=', now()->subHour());
-        $all = (clone $recent)->count();
-        if ($all < self::LATE_FLEET) {
-            return false;
-        }
 
-        return (clone $recent)->where('last_seen_at', '<', $quietSince)->count() / $all > self::LATE_SHARE;
+        return Cache::has('app-nodes:panel-late');
+    }
+
+    /**
+     * A machine's report got through: when it's the first in over
+     * INGEST_QUIET from any machine, every machine gets LOST_AFTER from
+     * now to be heard again (panelLate()).
+     */
+    public static function reported(): void
+    {
+        if (! filled(config('daemon.multi_server_since'))) {
+            return;
+        }
+        $now = now()->getTimestamp();
+        $last = Cache::get('app-nodes:reported-at');
+        if (is_int($last) && $now - $last > self::INGEST_QUIET) {
+            self::holdFromNow();
+        }
+        // Machines report every few seconds: noting it every few is enough.
+        if (! is_int($last) || $now - $last >= 5) {
+            Cache::forever('app-nodes:reported-at', $now);
+        }
+    }
+
+    /** Nothing is marked lost or stuck for LOST_AFTER from now. */
+    private static function holdFromNow(): void
+    {
+        Cache::put('app-nodes:panel-late', now()->getTimestamp(), now()->addSeconds(self::LOST_AFTER));
     }
 
     /**
@@ -862,13 +943,36 @@ final class AppNodes
                 if ($row === null || $row->busy()) {
                     throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
                 }
-                if ($row->state === 'lost') {
+                if (in_array($row->state, ['lost', 'failed'], true)) {
                     return $this->setTargetNow($entry, $app, $node, $count, $user);
                 }
                 $job = $this->send($node, $user, 'scale', ['type' => 'scale', 'service' => $app, 'replicas' => (int) $row->replicas, 'drain_secs' => AppScaling::DRAIN_SECS, 'elsewhere' => true], $app);
                 $row->forceFill(['state' => 'starting', 'target' => $row->replicas, 'job_id' => $job->id, 'error' => null])->save();
 
                 return $job;
+            }, 10);
+        } catch (LockTimeoutException) {
+            throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
+        }
+    }
+
+    /**
+     * A machine marked lost reports again, but the app has the copies it
+     * needs: the ones still running there stop. Its proxy stopped sending
+     * to them already; they go the way of any copies taken away
+     * (`removing`, then a scale to 0 there), and the row with them.
+     *
+     * @throws RuntimeException when it can't be done now
+     */
+    public function retireLost(Machine $entry, string $app, Machine $node, User $user): void
+    {
+        try {
+            self::locked($entry, $app, function () use ($entry, $app, $node, $user) {
+                $row = AppRemote::query()->where('machine_id', $entry->id)->where('service', $app)->where('node_machine_id', $node->id)->with(['machine', 'node'])->first();
+                if ($row === null || $row->state !== 'lost' || $row->proxy_owed || $row->job_id !== null) {
+                    throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
+                }
+                $this->remove(collect([$row]), $entry, $app, $user);
             }, 10);
         } catch (LockTimeoutException) {
             throw new RuntimeException(ScalingReason::of(':app’s copies on :machine are still changing.', ['app' => $app, 'machine' => $node->name])->translated());
