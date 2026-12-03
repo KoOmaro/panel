@@ -196,7 +196,7 @@ test('an AppRole turned on at another path signs in there, and the account says 
     $bao->approle = 'apps/approle';
     $workspace = Workspace::factory()->create();
 
-    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'auth_mount' => '/auth/apps/approle/'])->assertSessionHasNoErrors();
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'auth_mount' => '/apps/approle/'])->assertSessionHasNoErrors();
 
     $integration = Integration::query()->sole();
     expect($integration->credential('auth_mount'))->toBe('apps/approle')
@@ -366,4 +366,79 @@ test('OpenBao’s errors are said in the person’s language', function () {
 
     openBaoConnect($workspace, ['namespace' => 'team-b'])
         ->assertSessionHasErrors(['credentials.namespace' => 'OpenBao hat keinen Namespace team-b. Prüfen Sie den Pfad, oder lassen Sie ihn für den Root-Namespace leer.']);
+});
+
+test('a 400 with no words from OpenBao is about the IDs, not OpenBao’s words twice', function () {
+    $bao = FakeOpenBao::install();
+    $bao->loginRefused = '';
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID])
+        ->assertSessionHasErrors(['credentials.secret' => 'OpenBao turned the role ID and secret ID down. Check both are copied in full and the secret ID hasn’t expired or run out of uses.']);
+});
+
+test('an AppRole path is kept as it was typed, so Check again signs in at the same one', function () {
+    $bao = FakeOpenBao::install();
+    $bao->approle = 'auth/team-login';
+    $workspace = Workspace::factory()->create();
+
+    openBaoConnect($workspace, ['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID, 'auth_mount' => 'auth/team-login'])->assertSessionHasNoErrors();
+    $integration = Integration::query()->sole();
+    $this->actingAs($workspace->owner)->post($workspace->url('/integrations/'.$integration->id.'/check'))->assertRedirect();
+
+    expect($integration->refresh()->credential('auth_mount'))->toBe('auth/team-login')
+        ->and($integration->status)->toBe(Integration::CONNECTED)
+        ->and(array_values(array_filter($bao->called(), fn (string $call) => str_ends_with($call, '/login'))))->toBe(['POST auth/auth/team-login/login', 'POST auth/auth/team-login/login']);
+});
+
+/** An OpenBao account as it was kept before the AppRole path field: the same credentials, without auth_mount. */
+function openBaoLegacy(Integration $integration): Integration
+{
+    $credentials = $integration->credentials;
+    unset($credentials['auth_mount']);
+    $integration->forceFill(['credentials' => $credentials, 'fingerprint' => Integration::fingerprintOf('openbao', $credentials)])->save();
+
+    return $integration;
+}
+
+function openBaoMigrate(): void
+{
+    (require database_path('migrations/2026_12_31_005700_add_auth_mount_to_openbao_integrations.php'))->up();
+}
+
+test('an account connected before the AppRole path field is caught as connected already once it’s migrated', function (array $credentials) {
+    FakeOpenBao::install();
+    $workspace = Workspace::factory()->create();
+    openBaoConnect($workspace, $credentials)->assertSessionHasNoErrors();
+    $legacy = openBaoLegacy(Integration::query()->sole());
+
+    openBaoMigrate();
+
+    $legacy->refresh();
+    expect($legacy->credential('auth_mount'))->toBe('approle')
+        ->and($legacy->credential('secret'))->toBe($credentials['secret'] ?? FakeOpenBao::TOKEN)
+        ->and($legacy->fingerprint)->toBe(Integration::fingerprintOf('openbao', $legacy->credentials));
+    openBaoConnect($workspace, $credentials)->assertSessionHasErrors(['credentials.secret' => 'This account is connected already, as bao.example.com.']);
+    expect(Integration::query()->count())->toBe(1);
+})->with([
+    'a token' => [[]],
+    'an AppRole' => [['role_id' => FakeOpenBao::ROLE_ID, 'secret' => FakeOpenBao::SECRET_ID]],
+]);
+
+test('the migration leaves accounts that have an AppRole path, other providers and a duplicate already made as they are', function () {
+    FakeOpenBao::install();
+    $workspace = Workspace::factory()->create();
+    openBaoConnect($workspace)->assertSessionHasNoErrors();
+    $legacy = openBaoLegacy(Integration::query()->sole());
+    openBaoConnect($workspace)->assertSessionHasNoErrors();
+    $current = Integration::query()->whereKeyNot($legacy->id)->sole();
+    $other = $workspace->integrations()->create(['provider' => 'grafana', 'label' => 'g', 'credentials' => ['token' => 'x'], 'fingerprint' => Integration::fingerprintOf('grafana', ['token' => 'x'])]);
+    $before = Integration::query()->pluck('fingerprint', 'id')->all();
+
+    openBaoMigrate();
+
+    expect(Integration::query()->pluck('fingerprint', 'id')->all())->toBe($before)
+        ->and($legacy->refresh()->credentials)->not->toHaveKey('auth_mount')
+        ->and($current->refresh()->credential('auth_mount'))->toBe('approle')
+        ->and($other->refresh()->credentials)->toBe(['token' => 'x']);
 });
