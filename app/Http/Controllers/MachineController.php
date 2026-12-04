@@ -182,7 +182,7 @@ class MachineController extends Controller
                 'count' => $machine->updates_count,
                 'security' => $machine->security_updates_count,
                 'checkedAt' => $machine->updates_checked_at?->toIso8601String(),
-                'rebootRequired' => $machine->reboot_required,
+                'rebootRequired' => $machine->needsReboot(),
                 'packages' => array_slice(PackageUpdates::sorted(PackageUpdates::stored($machine)), 0, 200),
             ],
             'backup' => [

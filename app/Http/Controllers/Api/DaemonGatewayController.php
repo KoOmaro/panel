@@ -37,6 +37,7 @@ use App\Support\Machines\MachineVitals;
 use App\Support\Machines\PackageUpdates;
 use App\Support\Machines\Readme\MachineReadmes;
 use App\Support\Machines\SshAccess;
+use App\Support\Machines\StaleServices;
 use App\Support\Projects\ProjectData;
 use App\Support\Projects\ProjectLinks;
 use App\Support\Projects\ProjectNetwork;
@@ -300,6 +301,7 @@ class DaemonGatewayController extends Controller
                         if ($job->kind === SshAccess::KIND) {
                             SshAccess::finished($job);
                         }
+                        StaleServices::ingest($job);
                     }
 
                     if ($job->kind === 'backup_to') {

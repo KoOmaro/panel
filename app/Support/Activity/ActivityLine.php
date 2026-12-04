@@ -82,6 +82,7 @@ final class ActivityLine
                 (int) ($meta['volumes'] ?? 0) > 0 ? $t((int) $meta['volumes'] === 1 ? '1 volume' : ':count volumes', ['count' => (string) $meta['volumes']]) : null,
                 ($meta['build_cache'] ?? false) ? $t('the build cache') : null,
             ]))) ?: null, 'warn'),
+            'machine.restart_services' => $set($t('restarted :services on', ['services' => implode(', ', array_slice(array_map('strval', (array) ($meta['services'] ?? [])), 0, 6))]), null, 'warn'),
             'machine.firewall' => $set($t(($meta['action'] ?? null) === 'open' ? 'opened port :port on' : 'closed port :port on', ['port' => $meta['port'] ?? '']), null, ($meta['action'] ?? null) === 'open' ? 'warn' : 'neutral'),
             'machine.traffic' => $set(($meta['enabled'] ?? null) === true ? 'started counting site traffic on' : 'stopped counting site traffic on'),
             'machine.traffic_timing' => $set($t('added response times to :site’s access log on', ['site' => (string) ($meta['site'] ?? '')]), null, 'warn'),
