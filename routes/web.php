@@ -67,6 +67,7 @@ use App\Http\Controllers\Mcp\OAuthAuthorizeController;
 use App\Http\Controllers\MonitorController;
 use App\Http\Controllers\N8nController;
 use App\Http\Controllers\PanelBackupController;
+use App\Http\Controllers\PanelInstallScriptController;
 use App\Http\Controllers\PanelUpdateController;
 use App\Http\Controllers\PanelVersionController;
 use App\Http\Controllers\ProjectController;
@@ -155,6 +156,8 @@ Route::get('_domain/handoff/{token}', [WorkspaceDomainController::class, 'handof
 Route::get('/', fn (Request $request) => Edition::home($request))->name('home');
 
 Route::get('install.sh', DaemonInstallScriptController::class)->middleware('throttle:60,1')->name('daemon.install-script');
+
+Route::get('panel.sh', PanelInstallScriptController::class)->middleware('throttle:60,1')->name('panel.install-script');
 
 Route::get('robots.txt', RobotsTxtController::class)->middleware('throttle:60,1')->name('robots');
 
