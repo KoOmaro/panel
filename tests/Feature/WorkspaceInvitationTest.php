@@ -1,6 +1,5 @@
 <?php
 
-use App\Enums\Plan;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceInvitation;
@@ -60,9 +59,9 @@ test('existing members cannot be invited', function () {
         ->assertSessionHasErrors('email');
 });
 
-test('starter workspaces can only invite admins', function () {
+test('a workspace with no plan can only invite admins', function () {
     Notification::fake();
-    $workspace = Workspace::factory()->onPlan(Plan::Essential)->create();
+    $workspace = Workspace::factory()->trialExpired()->create();
 
     $this->actingAs($workspace->owner)
         ->post(inviteUrl($workspace), ['email' => 'sam@example.com', 'role' => 'member'])

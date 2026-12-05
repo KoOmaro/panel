@@ -38,6 +38,8 @@ import ExtensionSlot from '@/components/ExtensionSlot.vue';
 import type { Component } from 'vue';
 import PickerMenu from '@/components/workspace/PickerMenu.vue';
 import type { PickerOption } from '@/components/workspace/PickerMenu.vue';
+import ScimProvisioning from '@/components/workspace/ScimProvisioning.vue';
+import type { ScimSettings } from '@/components/workspace/ScimProvisioning.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
 import Tile from '@/components/workspace/Tile.vue';
 
@@ -70,6 +72,7 @@ type Props = {
     requireTwoFactor: boolean;
     joinRequests: JoinRequest[];
     joinRole: string;
+    scim?: ScimSettings | null;
 };
 
 type JoinRequest = {
@@ -632,6 +635,13 @@ const selectClass =
                 </li>
             </ul>
         </Tile>
+
+        <ScimProvisioning
+            v-if="scim"
+            :workspace-name="workspace.name"
+            :scim="scim"
+            :role-options="joinRoleOptions"
+        />
 
         <ExtensionSlot
             :parts="slotParts"

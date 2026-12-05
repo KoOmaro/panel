@@ -27,6 +27,8 @@ import PickerMenu from '@/components/workspace/PickerMenu.vue';
 import type { PickerOption } from '@/components/workspace/PickerMenu.vue';
 import PlanLock from '@/components/workspace/PlanLock.vue';
 import SettingsRow from '@/components/workspace/SettingsRow.vue';
+import SingleSignOn from '@/components/workspace/SingleSignOn.vue';
+import type { Sso } from '@/components/workspace/sso';
 import VerifiedDomains from '@/components/workspace/VerifiedDomains.vue';
 import type { EmailDomains } from '@/components/workspace/VerifiedDomains.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
@@ -54,6 +56,7 @@ type Props = {
     withoutTwoFactor: { id: number; name: string; email: string }[];
     emailDomains: EmailDomains | null;
     googleSignIn: GoogleSignIn | null;
+    sso?: Sso | null;
 } & ManagePasskeysProps &
     ManageTwoFactorProps;
 
@@ -414,6 +417,12 @@ function onPassword(event: Event): void {
                 </div>
             </PlanLock>
         </section>
+
+        <SingleSignOn
+            v-if="sso"
+            :sso="sso"
+            :workspace-name="String(workspace.name)"
+        />
 
         <ExtensionSlot
             :parts="slotParts"

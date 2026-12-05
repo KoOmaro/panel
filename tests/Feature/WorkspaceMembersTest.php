@@ -1,6 +1,5 @@
 <?php
 
-use App\Enums\Plan;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceInvitation;
@@ -125,8 +124,8 @@ test('people outside the workspace are not found', function () {
         ->assertNotFound();
 });
 
-test('starter workspaces cannot use staff roles', function () {
-    $workspace = Workspace::factory()->onPlan(Plan::Essential)->create();
+test('a workspace with no plan cannot use staff roles', function () {
+    $workspace = Workspace::factory()->trialExpired()->create();
     $admin = joinAs($workspace, 'admin');
 
     $this->actingAs($workspace->owner)
