@@ -8,6 +8,7 @@ use App\Sso\Models\WorkspaceSsoConnection;
 use App\Sso\SsoSession;
 use App\Support\Auth\GoogleTeamAccess;
 use App\Support\Domains\CustomDomains;
+use App\Support\Workspaces\Dashboard;
 use Inertia\Testing\AssertableInertia as Assert;
 
 beforeEach(fn () => CustomDomains::forget());
@@ -27,7 +28,7 @@ test('the hand-off carries an SSO sign-in, so a workspace that requires SSO lets
     $connection->forceFill(['enabled' => true, 'issuer' => 'https://idp.example.com', 'client_id' => 'x'])->save();
     $member = User::factory()->create(['email' => 'ada@acme.com']);
     $workspace->members()->attach($member, ['role' => 'member']);
-    $sub = 'https://'.$workspace->subdomain();
+    $sub = Dashboard::url($workspace->slug);
 
     $go = $this->actingAs($member)
         ->withSession([GoogleTeamAccess::VIA => 'sso', SsoSession::CONNECTION => $connection->id])
