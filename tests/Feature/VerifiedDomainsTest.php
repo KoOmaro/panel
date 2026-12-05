@@ -54,6 +54,7 @@ test('verified domains show on Pro and Scale without Google sign-in set up', fun
 })->with([Plan::Pro, Plan::Business]);
 
 test('verified domains aren’t shown without a plan or to people who can’t manage settings', function () {
+    config(['serveros.hard_paywall' => false]);
     $essential = Workspace::factory()->trialExpired()->create();
     vdSecurity($essential)->assertInertia(fn (Assert $page) => $page->where('emailDomains', null));
 

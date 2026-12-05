@@ -123,6 +123,7 @@ test('a domain verified by another workspace cannot be verified again', function
 });
 
 test('verified domains need a plan, and settings rights', function () {
+    config(['serveros.hard_paywall' => false]);
     $essential = Workspace::factory()->trialExpired()->create();
     $this->actingAs($essential->owner)
         ->post(gtaHost($essential, '/settings/email-domains'), ['domain' => 'acme.com'])
@@ -231,6 +232,7 @@ test('joining as a custom role sits it on top of Viewer, on Scale', function () 
 });
 
 test('the join role needs a plan, and is one of this workspace’s roles', function () {
+    config(['serveros.hard_paywall' => false]);
     $lapsed = Workspace::factory()->trialExpired()->create();
     $this->actingAs($lapsed->owner)
         ->put(gtaHost($lapsed, '/settings/domain-join'), ['mode' => 'auto', 'role' => 'admin'])
@@ -441,6 +443,7 @@ test('turning it on needs a verified domain, and a way in for whoever does it', 
 });
 
 test('turning it on needs a plan', function () {
+    config(['serveros.hard_paywall' => false]);
     $workspace = verifiedDomainFor(join: 'off');
     $workspace->forceFill(['plan' => null, 'trial_ends_at' => now()->subDay()])->save();
 

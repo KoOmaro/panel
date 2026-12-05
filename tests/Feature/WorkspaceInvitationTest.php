@@ -60,6 +60,7 @@ test('existing members cannot be invited', function () {
 });
 
 test('a workspace with no plan can only invite admins', function () {
+    config(['serveros.hard_paywall' => false]);
     Notification::fake();
     $workspace = Workspace::factory()->trialExpired()->create();
 

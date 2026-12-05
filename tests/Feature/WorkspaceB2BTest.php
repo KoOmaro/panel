@@ -33,6 +33,7 @@ test('a Scale workspace can make a role and give it to someone', function () {
 });
 
 test('custom roles need a plan, and fall back to the base role without one', function () {
+    config(['serveros.hard_paywall' => false]);
     $workspace = Workspace::factory()->trialExpired()->create();
 
     $this->actingAs($workspace->owner)->post(onHost($workspace, '/settings/roles'), [

@@ -125,6 +125,7 @@ test('people outside the workspace are not found', function () {
 });
 
 test('a workspace with no plan cannot use staff roles', function () {
+    config(['serveros.hard_paywall' => false]);
     $workspace = Workspace::factory()->trialExpired()->create();
     $admin = joinAs($workspace, 'admin');
 
