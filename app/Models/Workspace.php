@@ -551,7 +551,8 @@ class Workspace extends Model
 
         return [
             'plan' => $this->effectivePlan()?->value,
-            'planLabel' => $this->effectivePlan()?->label(),
+            // With no plan, whoever bills the workspace can still name what it's on.
+            'planLabel' => $this->effectivePlan()?->label() ?? ($billing['planLabel'] ?? null),
             'interval' => $this->billing_interval?->value,
             'subscriptionStatus' => $billing['subscriptionStatus'],
             'graceUntil' => $this->plan !== null ? $this->plan_grace_until?->toIso8601String() : null,
