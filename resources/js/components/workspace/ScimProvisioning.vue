@@ -17,7 +17,6 @@ import AppButton from '@/components/workspace/AppButton.vue';
 import DangerButton from '@/components/workspace/DangerButton.vue';
 import PickerMenu from '@/components/workspace/PickerMenu.vue';
 import type { PickerOption } from '@/components/workspace/PickerMenu.vue';
-import PlanLock from '@/components/workspace/PlanLock.vue';
 import SubmitButton from '@/components/workspace/SubmitButton.vue';
 import { timeAgo } from '@/lib/timeAgo';
 import { toast } from '@/lib/toast';
@@ -199,400 +198,372 @@ const code =
             </p>
         </div>
 
-        <PlanLock
-            :locked="!scim.available"
-            :feature="$t('Provisioning with SCIM')"
-            plan="business"
-            :description="
-                $t(
-                    'People you add in Okta or Entra ID show up here, and people you remove there lose access here.',
-                )
-            "
-        >
-            <div class="flex flex-col gap-3">
-                <div class="ds-tile ds-tile-rows flex flex-col">
-                    <div class="ds-tile-row flex flex-col gap-2 px-5 py-3.5">
-                        <span :class="labelClass">{{
-                            $t('SCIM base URL')
-                        }}</span>
-                        <div class="flex gap-2">
-                            <input
-                                class="h-9 min-w-0 grow rounded-md border border-(--ds-border) bg-(--ds-field) px-3 font-ui-mono text-[12px]/5"
-                                :class="focusRing"
-                                :value="scim.baseUrl"
-                                readonly
-                                :aria-label="$t('SCIM base URL')"
-                                @focus="
-                                    ($event.target as HTMLInputElement).select()
-                                "
+        <div class="flex flex-col gap-3">
+            <div class="ds-tile ds-tile-rows flex flex-col">
+                <div class="ds-tile-row flex flex-col gap-2 px-5 py-3.5">
+                    <span :class="labelClass">{{ $t('SCIM base URL') }}</span>
+                    <div class="flex gap-2">
+                        <input
+                            class="h-9 min-w-0 grow rounded-md border border-(--ds-border) bg-(--ds-field) px-3 font-ui-mono text-[12px]/5"
+                            :class="focusRing"
+                            :value="scim.baseUrl"
+                            readonly
+                            :aria-label="$t('SCIM base URL')"
+                            @focus="
+                                ($event.target as HTMLInputElement).select()
+                            "
+                        />
+                        <AppButton @click="copy(scim.baseUrl, 'url')">
+                            <component
+                                :is="copied === 'url' ? Check : Copy"
+                                class="size-3.5"
+                                :stroke-width="1.75"
                             />
-                            <AppButton @click="copy(scim.baseUrl, 'url')">
-                                <component
-                                    :is="copied === 'url' ? Check : Copy"
-                                    class="size-3.5"
-                                    :stroke-width="1.75"
-                                />
-                                {{
-                                    copied === 'url' ? $t('Copied') : $t('Copy')
-                                }}
-                            </AppButton>
-                        </div>
-                        <p
-                            v-if="scim.verifiedDomains.length"
-                            class="text-[12.5px]/5 text-(--ds-text-muted)"
+                            {{ copied === 'url' ? $t('Copied') : $t('Copy') }}
+                        </AppButton>
+                    </div>
+                    <p
+                        v-if="scim.verifiedDomains.length"
+                        class="text-[12.5px]/5 text-(--ds-text-muted)"
+                    >
+                        {{
+                            $t(
+                                'It adds people with an email on :domains. People already in the workspace can be on any domain.',
+                                {
+                                    domains: scim.verifiedDomains.join(', '),
+                                },
+                            )
+                        }}
+                    </p>
+                    <p v-else class="text-[12.5px]/5 text-(--ds-amber)">
+                        {{
+                            $t(
+                                'Verify your company’s email domain first. SCIM only adds people on a verified domain.',
+                            ) + ' '
+                        }}
+                        <Link
+                            :href="
+                                workspacePath(
+                                    '/settings/security#verified-domains',
+                                )
+                            "
+                            class="underline underline-offset-2"
+                            >{{ $t('Verify a domain') }}</Link
                         >
+                    </p>
+                </div>
+
+                <div
+                    class="ds-tile-row flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 py-3.5"
+                >
+                    <div class="flex min-w-0 flex-col gap-0.5">
+                        <span class="text-[13.5px]/5 font-medium">{{
+                            $t('Role for new people')
+                        }}</span>
+                        <span class="text-[13px]/5 text-(--ds-text-muted)">
                             {{
                                 $t(
-                                    'It adds people with an email on :domains. People already in the workspace can be on any domain.',
+                                    'What people added by SCIM join as, unless their groups give them a role.',
+                                )
+                            }}
+                        </span>
+                    </div>
+                    <div class="w-full sm:w-44">
+                        <PickerMenu
+                            id="scim-role"
+                            v-model="role"
+                            :options="roleOptions"
+                            @update:model-value="saveRole"
+                        />
+                    </div>
+                    <InputError
+                        class="w-full"
+                        :message="roleError ?? undefined"
+                    />
+                </div>
+            </div>
+
+            <div class="ds-tile flex flex-col">
+                <div
+                    class="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
+                >
+                    <div class="flex min-w-0 flex-col">
+                        <span class="text-[13.5px]/5 font-medium">{{
+                            $t('Tokens')
+                        }}</span>
+                        <span class="text-[13px]/5 text-(--ds-text-muted)">
+                            {{
+                                $t(
+                                    'Your identity provider sends one with every request. Revoking stops it at once.',
+                                )
+                            }}
+                        </span>
+                    </div>
+                    <AppButton size="sm" @click="newToken">
+                        {{ $t('New token') }}
+                    </AppButton>
+                </div>
+                <div
+                    v-if="scim.tokens.length"
+                    class="overflow-x-auto border-t border-(--ds-divider)"
+                >
+                    <table class="w-full min-w-[560px] text-[13px]/5">
+                        <thead>
+                            <tr class="text-(--ds-text-muted)">
+                                <th :class="[th, 'pl-5']">
+                                    {{ $t('Name') }}
+                                </th>
+                                <th :class="th">{{ $t('Token') }}</th>
+                                <th :class="th">{{ $t('Made') }}</th>
+                                <th :class="th">{{ $t('Last used') }}</th>
+                                <th :class="[th, 'pr-5']" />
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr
+                                v-for="token in scim.tokens"
+                                :key="token.id"
+                                class="border-t border-(--ds-divider)"
+                            >
+                                <td class="px-3 py-2.5 pl-5 font-medium">
+                                    {{ token.name }}
+                                </td>
+                                <td
+                                    class="px-3 py-2.5 font-ui-mono text-[12px] text-(--ds-text-muted)"
+                                >
+                                    {{ token.prefix }}…
+                                </td>
+                                <td class="px-3 py-2.5 text-(--ds-text-muted)">
+                                    {{ timeAgo(token.createdAt) }}
+                                    <template v-if="token.createdBy">
+                                        {{
+                                            ' ' +
+                                            $t('by :name', {
+                                                name: token.createdBy,
+                                            })
+                                        }}
+                                    </template>
+                                </td>
+                                <td class="px-3 py-2.5 text-(--ds-text-muted)">
+                                    {{
+                                        token.lastUsedAt
+                                            ? timeAgo(token.lastUsedAt)
+                                            : $t('Never')
+                                    }}
+                                </td>
+                                <td class="px-3 py-2.5 pr-5 text-right">
+                                    <AppButton
+                                        size="xs"
+                                        @click="revoking = token"
+                                    >
+                                        {{ $t('Revoke') }}
+                                    </AppButton>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <p
+                    v-else
+                    class="border-t border-(--ds-divider) px-5 py-5 text-center text-[13px]/5 text-(--ds-text-muted)"
+                >
+                    {{ $t('No tokens yet.') }}
+                </p>
+            </div>
+
+            <div class="ds-tile flex flex-col">
+                <div
+                    class="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
+                >
+                    <span class="text-[13.5px]/5 font-medium">{{
+                        $t('Set it up')
+                    }}</span>
+                    <div
+                        class="ds-segments ds-segments--sm"
+                        role="group"
+                        :aria-label="$t('Identity provider')"
+                    >
+                        <button
+                            v-for="option in guides"
+                            :key="option.value"
+                            type="button"
+                            :aria-pressed="guide === option.value"
+                            :class="focusRing"
+                            @click="guide = option.value"
+                        >
+                            {{ option.label }}
+                        </button>
+                    </div>
+                </div>
+
+                <ol
+                    v-if="guide === 'okta'"
+                    class="flex list-decimal flex-col gap-2 border-t border-(--ds-divider) py-4 pr-5 pl-10 text-[13px]/5 text-(--ds-text-secondary)"
+                >
+                    <li>
+                        {{
+                            $t(
+                                'In Okta, open the app you use for ServerOS, or make one under Applications. In its General tab, edit App Settings and turn on SCIM provisioning.',
+                            )
+                        }}
+                    </li>
+                    <li>
+                        {{
+                            $t('In the Provisioning tab, paste the base URL as')
+                        }}
+                        <span :class="code">SCIM connector base URL</span>.
+                        {{ $t('Set') }}
+                        <span :class="code"
+                            >Unique identifier field for users</span
+                        >
+                        {{ $t('to') }}
+                        <span :class="code">userName</span>.
+                    </li>
+                    <li>
+                        {{ $t('Tick') }}
+                        <span :class="code">Push New Users</span>,
+                        <span :class="code">Push Profile Updates</span>
+                        {{ $t('and') }}
+                        <span :class="code">Push Groups</span>.
+                        {{ $t('For Authentication Mode pick') }}
+                        <span :class="code">HTTP Header</span>
+                        {{
+                            $t(
+                                'and paste a token from here. Test the connection, then save.',
+                            )
+                        }}
+                    </li>
+                    <li>
+                        {{ $t('Under To App, turn on') }}
+                        <span :class="code">Create Users</span>,
+                        <span :class="code">Update User Attributes</span>
+                        {{ $t('and') }}
+                        <span :class="code">Deactivate Users</span>.
+                    </li>
+                    <li>
+                        {{
+                            $t(
+                                'Assign people or groups to the app. Okta’s userName should be their work email. To send groups, add them in Push Groups.',
+                            )
+                        }}
+                    </li>
+                </ol>
+
+                <ol
+                    v-else
+                    class="flex list-decimal flex-col gap-2 border-t border-(--ds-divider) py-4 pr-5 pl-10 text-[13px]/5 text-(--ds-text-secondary)"
+                >
+                    <li>
+                        {{ $t('In Entra ID, go to') }}
+                        <span :class="code">Enterprise applications</span>
+                        {{ $t('and open your ServerOS app, or make one with') }}
+                        <span :class="code">Create your own application</span>
+                        ({{ $t('a non-gallery app') }}).
+                    </li>
+                    <li>
+                        {{ $t('Open') }}
+                        <span :class="code">Provisioning</span>
+                        {{ $t('and set the mode to') }}
+                        <span :class="code">Automatic</span>.
+                    </li>
+                    <li>
+                        {{ $t('Paste the base URL as') }}
+                        <span :class="code">Tenant URL</span>
+                        {{ $t('and a token from here as') }}
+                        <span :class="code">Secret Token</span>.
+                        {{ $t('Test the connection, then save.') }}
+                    </li>
+                    <li>
+                        {{
+                            $t(
+                                'The default attribute mappings work. Make sure userName gets the person’s email, usually from userPrincipalName or mail.',
+                            )
+                        }}
+                    </li>
+                    <li>
+                        {{
+                            $t(
+                                'Assign users and groups to the app, then start provisioning. Entra ID syncs on its own schedule, about every 40 minutes.',
+                            )
+                        }}
+                    </li>
+                </ol>
+
+                <p
+                    class="border-t border-(--ds-divider) px-5 py-3 text-[12.5px]/5 text-(--ds-text-muted)"
+                >
+                    {{
+                        $t(
+                            'Deactivating or unassigning someone removes them from :name and stops Google sign-in on your domain letting them back in. Their ServerOS account stays, since they may be in other workspaces. The owner is never removed.',
+                            { name: workspaceName },
+                        )
+                    }}
+                </p>
+            </div>
+
+            <div class="ds-tile flex flex-col">
+                <div
+                    class="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
+                >
+                    <div class="flex min-w-0 flex-col">
+                        <span class="text-[13.5px]/5 font-medium">{{
+                            $t('Recent provisioning')
+                        }}</span>
+                        <span class="text-[13px]/5 text-(--ds-text-muted)">
+                            {{
+                                $t(
+                                    ':users people and :groups groups managed by SCIM.',
                                     {
-                                        domains:
-                                            scim.verifiedDomains.join(', '),
+                                        users: String(scim.users),
+                                        groups: String(scim.groups),
                                     },
                                 )
                             }}
-                        </p>
-                        <p v-else class="text-[12.5px]/5 text-(--ds-amber)">
-                            {{
-                                $t(
-                                    'Verify your company’s email domain first. SCIM only adds people on a verified domain.',
-                                ) + ' '
-                            }}
-                            <Link
-                                href="/settings/security#verified-domains"
-                                class="underline underline-offset-2"
-                                >{{ $t('Verify a domain') }}</Link
-                            >
-                        </p>
+                        </span>
                     </div>
-
-                    <div
-                        class="ds-tile-row flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 py-3.5"
+                    <AppButton
+                        size="sm"
+                        variant="quiet"
+                        :href="workspacePath('/activity')"
                     >
-                        <div class="flex min-w-0 flex-col gap-0.5">
-                            <span class="text-[13.5px]/5 font-medium">{{
-                                $t('Role for new people')
-                            }}</span>
-                            <span class="text-[13px]/5 text-(--ds-text-muted)">
-                                {{
-                                    $t(
-                                        'What people added by SCIM join as, unless their groups give them a role.',
-                                    )
-                                }}
-                            </span>
-                        </div>
-                        <div class="w-full sm:w-44">
-                            <PickerMenu
-                                id="scim-role"
-                                v-model="role"
-                                :options="roleOptions"
-                                @update:model-value="saveRole"
-                            />
-                        </div>
-                        <InputError
-                            class="w-full"
-                            :message="roleError ?? undefined"
+                        {{ $t('All activity') }}
+                    </AppButton>
+                </div>
+                <ul
+                    v-if="scim.events.length"
+                    class="ds-tile-rows flex flex-col border-t border-(--ds-divider)"
+                >
+                    <li
+                        v-for="event in scim.events"
+                        :key="event.id"
+                        class="ds-tile-row flex items-start gap-3 px-5 py-2.5 text-[13px]/5"
+                    >
+                        <span
+                            class="mt-1.75 size-1.5 shrink-0 rounded-full"
+                            :class="tones[event.tone] ?? 'bg-(--ds-text-faint)'"
+                            aria-hidden="true"
                         />
-                    </div>
-                </div>
-
-                <div class="ds-tile flex flex-col">
-                    <div
-                        class="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
-                    >
-                        <div class="flex min-w-0 flex-col">
-                            <span class="text-[13.5px]/5 font-medium">{{
-                                $t('Tokens')
-                            }}</span>
-                            <span class="text-[13px]/5 text-(--ds-text-muted)">
-                                {{
-                                    $t(
-                                        'Your identity provider sends one with every request. Revoking stops it at once.',
-                                    )
-                                }}
-                            </span>
-                        </div>
-                        <AppButton size="sm" @click="newToken">
-                            {{ $t('New token') }}
-                        </AppButton>
-                    </div>
-                    <div
-                        v-if="scim.tokens.length"
-                        class="overflow-x-auto border-t border-(--ds-divider)"
-                    >
-                        <table class="w-full min-w-[560px] text-[13px]/5">
-                            <thead>
-                                <tr class="text-(--ds-text-muted)">
-                                    <th :class="[th, 'pl-5']">
-                                        {{ $t('Name') }}
-                                    </th>
-                                    <th :class="th">{{ $t('Token') }}</th>
-                                    <th :class="th">{{ $t('Made') }}</th>
-                                    <th :class="th">{{ $t('Last used') }}</th>
-                                    <th :class="[th, 'pr-5']" />
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <tr
-                                    v-for="token in scim.tokens"
-                                    :key="token.id"
-                                    class="border-t border-(--ds-divider)"
-                                >
-                                    <td class="px-3 py-2.5 pl-5 font-medium">
-                                        {{ token.name }}
-                                    </td>
-                                    <td
-                                        class="px-3 py-2.5 font-ui-mono text-[12px] text-(--ds-text-muted)"
-                                    >
-                                        {{ token.prefix }}…
-                                    </td>
-                                    <td
-                                        class="px-3 py-2.5 text-(--ds-text-muted)"
-                                    >
-                                        {{ timeAgo(token.createdAt) }}
-                                        <template v-if="token.createdBy">
-                                            {{
-                                                ' ' +
-                                                $t('by :name', {
-                                                    name: token.createdBy,
-                                                })
-                                            }}
-                                        </template>
-                                    </td>
-                                    <td
-                                        class="px-3 py-2.5 text-(--ds-text-muted)"
-                                    >
-                                        {{
-                                            token.lastUsedAt
-                                                ? timeAgo(token.lastUsedAt)
-                                                : $t('Never')
-                                        }}
-                                    </td>
-                                    <td class="px-3 py-2.5 pr-5 text-right">
-                                        <AppButton
-                                            size="xs"
-                                            @click="revoking = token"
-                                        >
-                                            {{ $t('Revoke') }}
-                                        </AppButton>
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                    <p
-                        v-else
-                        class="border-t border-(--ds-divider) px-5 py-5 text-center text-[13px]/5 text-(--ds-text-muted)"
-                    >
-                        {{ $t('No tokens yet.') }}
-                    </p>
-                </div>
-
-                <div class="ds-tile flex flex-col">
-                    <div
-                        class="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
-                    >
-                        <span class="text-[13.5px]/5 font-medium">{{
-                            $t('Set it up')
-                        }}</span>
-                        <div
-                            class="ds-segments ds-segments--sm"
-                            role="group"
-                            :aria-label="$t('Identity provider')"
+                        <span class="min-w-0 grow text-(--ds-text-secondary)">
+                            {{ event.text }}
+                        </span>
+                        <span
+                            class="shrink-0 text-[12.5px] text-(--ds-text-muted)"
+                            >{{ timeAgo(event.at) }}</span
                         >
-                            <button
-                                v-for="option in guides"
-                                :key="option.value"
-                                type="button"
-                                :aria-pressed="guide === option.value"
-                                :class="focusRing"
-                                @click="guide = option.value"
-                            >
-                                {{ option.label }}
-                            </button>
-                        </div>
-                    </div>
-
-                    <ol
-                        v-if="guide === 'okta'"
-                        class="flex list-decimal flex-col gap-2 border-t border-(--ds-divider) py-4 pr-5 pl-10 text-[13px]/5 text-(--ds-text-secondary)"
-                    >
-                        <li>
-                            {{
-                                $t(
-                                    'In Okta, open the app you use for ServerOS, or make one under Applications. In its General tab, edit App Settings and turn on SCIM provisioning.',
-                                )
-                            }}
-                        </li>
-                        <li>
-                            {{
-                                $t(
-                                    'In the Provisioning tab, paste the base URL as',
-                                )
-                            }}
-                            <span :class="code">SCIM connector base URL</span>.
-                            {{ $t('Set') }}
-                            <span :class="code"
-                                >Unique identifier field for users</span
-                            >
-                            {{ $t('to') }}
-                            <span :class="code">userName</span>.
-                        </li>
-                        <li>
-                            {{ $t('Tick') }}
-                            <span :class="code">Push New Users</span>,
-                            <span :class="code">Push Profile Updates</span>
-                            {{ $t('and') }}
-                            <span :class="code">Push Groups</span>.
-                            {{ $t('For Authentication Mode pick') }}
-                            <span :class="code">HTTP Header</span>
-                            {{
-                                $t(
-                                    'and paste a token from here. Test the connection, then save.',
-                                )
-                            }}
-                        </li>
-                        <li>
-                            {{ $t('Under To App, turn on') }}
-                            <span :class="code">Create Users</span>,
-                            <span :class="code">Update User Attributes</span>
-                            {{ $t('and') }}
-                            <span :class="code">Deactivate Users</span>.
-                        </li>
-                        <li>
-                            {{
-                                $t(
-                                    'Assign people or groups to the app. Okta’s userName should be their work email. To send groups, add them in Push Groups.',
-                                )
-                            }}
-                        </li>
-                    </ol>
-
-                    <ol
-                        v-else
-                        class="flex list-decimal flex-col gap-2 border-t border-(--ds-divider) py-4 pr-5 pl-10 text-[13px]/5 text-(--ds-text-secondary)"
-                    >
-                        <li>
-                            {{ $t('In Entra ID, go to') }}
-                            <span :class="code">Enterprise applications</span>
-                            {{
-                                $t(
-                                    'and open your ServerOS app, or make one with',
-                                )
-                            }}
-                            <span :class="code"
-                                >Create your own application</span
-                            >
-                            ({{ $t('a non-gallery app') }}).
-                        </li>
-                        <li>
-                            {{ $t('Open') }}
-                            <span :class="code">Provisioning</span>
-                            {{ $t('and set the mode to') }}
-                            <span :class="code">Automatic</span>.
-                        </li>
-                        <li>
-                            {{ $t('Paste the base URL as') }}
-                            <span :class="code">Tenant URL</span>
-                            {{ $t('and a token from here as') }}
-                            <span :class="code">Secret Token</span>.
-                            {{ $t('Test the connection, then save.') }}
-                        </li>
-                        <li>
-                            {{
-                                $t(
-                                    'The default attribute mappings work. Make sure userName gets the person’s email, usually from userPrincipalName or mail.',
-                                )
-                            }}
-                        </li>
-                        <li>
-                            {{
-                                $t(
-                                    'Assign users and groups to the app, then start provisioning. Entra ID syncs on its own schedule, about every 40 minutes.',
-                                )
-                            }}
-                        </li>
-                    </ol>
-
-                    <p
-                        class="border-t border-(--ds-divider) px-5 py-3 text-[12.5px]/5 text-(--ds-text-muted)"
-                    >
-                        {{
-                            $t(
-                                'Deactivating or unassigning someone removes them from :name and stops Google sign-in on your domain letting them back in. Their ServerOS account stays, since they may be in other workspaces. The owner is never removed.',
-                                { name: workspaceName },
-                            )
-                        }}
-                    </p>
-                </div>
-
-                <div class="ds-tile flex flex-col">
-                    <div
-                        class="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
-                    >
-                        <div class="flex min-w-0 flex-col">
-                            <span class="text-[13.5px]/5 font-medium">{{
-                                $t('Recent provisioning')
-                            }}</span>
-                            <span class="text-[13px]/5 text-(--ds-text-muted)">
-                                {{
-                                    $t(
-                                        ':users people and :groups groups managed by SCIM.',
-                                        {
-                                            users: String(scim.users),
-                                            groups: String(scim.groups),
-                                        },
-                                    )
-                                }}
-                            </span>
-                        </div>
-                        <AppButton
-                            size="sm"
-                            variant="quiet"
-                            :href="workspacePath('/activity')"
-                        >
-                            {{ $t('All activity') }}
-                        </AppButton>
-                    </div>
-                    <ul
-                        v-if="scim.events.length"
-                        class="ds-tile-rows flex flex-col border-t border-(--ds-divider)"
-                    >
-                        <li
-                            v-for="event in scim.events"
-                            :key="event.id"
-                            class="ds-tile-row flex items-start gap-3 px-5 py-2.5 text-[13px]/5"
-                        >
-                            <span
-                                class="mt-1.75 size-1.5 shrink-0 rounded-full"
-                                :class="
-                                    tones[event.tone] ?? 'bg-(--ds-text-faint)'
-                                "
-                                aria-hidden="true"
-                            />
-                            <span
-                                class="min-w-0 grow text-(--ds-text-secondary)"
-                            >
-                                {{ event.text }}
-                            </span>
-                            <span
-                                class="shrink-0 text-[12.5px] text-(--ds-text-muted)"
-                                >{{ timeAgo(event.at) }}</span
-                            >
-                        </li>
-                    </ul>
-                    <p
-                        v-else
-                        class="border-t border-(--ds-divider) px-5 py-5 text-center text-[13px]/5 text-(--ds-text-muted)"
-                    >
-                        {{
-                            $t(
-                                'Nothing yet. What your identity provider does shows here.',
-                            )
-                        }}
-                    </p>
-                </div>
+                    </li>
+                </ul>
+                <p
+                    v-else
+                    class="border-t border-(--ds-divider) px-5 py-5 text-center text-[13px]/5 text-(--ds-text-muted)"
+                >
+                    {{
+                        $t(
+                            'Nothing yet. What your identity provider does shows here.',
+                        )
+                    }}
+                </p>
             </div>
-        </PlanLock>
+        </div>
     </section>
 
     <Dialog v-model:open="tokenOpen">

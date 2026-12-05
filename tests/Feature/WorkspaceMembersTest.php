@@ -130,5 +130,5 @@ test('a workspace with no plan cannot use staff roles', function () {
 
     $this->actingAs($workspace->owner)
         ->patch(membersUrl($workspace, "/{$admin->id}"), ['role' => 'member'])
-        ->assertSessionHasErrors(['role' => 'Member and Viewer roles are on Pro and Scale.']);
+        ->assertSessionHasErrors(['role' => 'Member and Viewer roles need a plan. Choose one first.']);
 });
