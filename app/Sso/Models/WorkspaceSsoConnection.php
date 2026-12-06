@@ -2,7 +2,9 @@
 
 namespace App\Sso\Models;
 
+use App\Enums\WorkspacePermission;
 use App\Enums\WorkspaceRole;
+use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceEmailDomain;
 use App\Support\Workspaces\RoleChoice;
@@ -56,6 +58,7 @@ use Illuminate\Support\Str;
  * @property string $group_attribute
  * @property bool $sync_roles
  * @property bool $shared_redirect_uri
+ * @property list<string>|null $ceiling
  * @property CarbonImmutable|null $tested_at
  * @property CarbonImmutable|null $last_used_at
  * @property CarbonImmutable|null $created_at
@@ -96,6 +99,7 @@ class WorkspaceSsoConnection extends Model
             'allow_idp_initiated' => 'boolean',
             'sync_roles' => 'boolean',
             'shared_redirect_uri' => 'boolean',
+            'ceiling' => 'array',
             'tested_at' => 'datetime',
             'last_used_at' => 'datetime',
         ];
@@ -181,6 +185,48 @@ class WorkspaceSsoConnection extends Model
         return $this->isOidc()
             ? filled($this->issuer) && filled($this->client_id)
             : filled($this->idp_entity_id) && filled($this->idp_sso_url) && ($this->idp_certificates ?? []) !== [];
+    }
+
+    /**
+     * The most this connection may give: what whoever turned it on had, less what anyone who changed it since
+     * lacked. A connection from before this was kept gives up to what an Admin has.
+     *
+     * @return list<WorkspacePermission>
+     */
+    public function ceiling(): array
+    {
+        if ($this->ceiling === null) {
+            return WorkspaceRole::Admin->permissions();
+        }
+
+        return array_values(array_filter(array_map(fn (string $p) => WorkspacePermission::tryFrom($p), $this->ceiling)));
+    }
+
+    /** @param  list<WorkspacePermission>  $permissions */
+    public function covers(array $permissions): bool
+    {
+        $ceiling = $this->ceiling();
+        foreach ($permissions as $permission) {
+            if (in_array($permission, WorkspacePermission::offered(), true) && ! in_array($permission, $ceiling, true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whoever changes the connection answers for it from then on. Turning it on is a fresh start; any other change
+     * can only lower what it gives.
+     */
+    public function answeredForBy(User $actor, bool $afresh = false): void
+    {
+        $held = $this->workspace->permissionsOf($actor);
+        if (! $afresh) {
+            $ceiling = $this->ceiling();
+            $held = array_values(array_filter($held, fn (WorkspacePermission $p) => in_array($p, $ceiling, true)));
+        }
+        $this->ceiling = array_map(fn (WorkspacePermission $p) => $p->value, $held);
     }
 
     public function defaultRole(): RoleChoice

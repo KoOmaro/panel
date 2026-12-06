@@ -2,10 +2,15 @@
 
 namespace App\Sso\Http;
 
+use App\Enums\WorkspaceRole;
 use App\Http\Controllers\Controller;
 use App\Models\Activity;
+use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceEmailDomain;
+use App\Scim\Models\ScimUser;
+use App\Scim\Models\WorkspaceScimToken;
+use App\Scim\ScimMembership;
 use App\Sso\GroupRoles;
 use App\Sso\Models\SsoIdentity;
 use App\Sso\Models\WorkspaceSsoConnection;
@@ -114,6 +119,14 @@ class WorkspaceSsoController extends Controller
                 ->from('workspace_sso_connections')
                 ->join('workspace_sso_connection_domains', 'workspace_sso_connection_domains.connection_id', '=', 'workspace_sso_connections.id')
                 ->whereColumn('workspace_sso_connection_domains.email_domain_id', 'workspace_email_domains.id'))->pluck('id')->all();
+        // People join as Member unless whoever makes the connection couldn't give that role themselves.
+        $connection->setRelation('workspace', $workspace);
+        $connection->default_role = WorkspaceRole::Member->value;
+        if (! $workspace->canGrant($request->user(), $connection->defaultRole()->permissions())) {
+            $connection->default_role = WorkspaceRole::Viewer->value;
+        }
+        $this->mustBeAbleToGive($workspace, $connection, $request->user(), 'type');
+        $connection->answeredForBy($request->user(), afresh: true);
         $connection->save();
         $connection->domains()->sync($domains);
         try {
@@ -195,6 +208,11 @@ class WorkspaceSsoController extends Controller
             return back();
         }
 
+        if ($domainsChanged || array_diff(array_keys($model->getDirty()), ['name']) !== []) {
+            $this->mustBeAbleToGive($workspace, $model, $request->user(), 'default_role');
+            $model->answeredForBy($request->user());
+        }
+
         // A connection pointed at another provider or client is set up again there, with its own redirect URI.
         if ($model->isDirty(['issuer', 'client_id'])) {
             $model->shared_redirect_uri = false;
@@ -221,7 +239,7 @@ class WorkspaceSsoController extends Controller
 
         Activity::record($workspace, 'sso.connection_update', $model->name, meta: [
             'changed' => array_values(array_diff($changed, [
-                'discovery', 'discovery_fetched_at', 'jwks', 'jwks_fetched_at', 'sp_private_key', 'sp_certificate', 'shared_redirect_uri',
+                'discovery', 'discovery_fetched_at', 'jwks', 'jwks_fetched_at', 'sp_private_key', 'sp_certificate', 'shared_redirect_uri', 'ceiling',
                 'sp_encryption_certificate', 'sp_encryption_private_key', 'tested_at', 'idp_metadata_refreshed_at', 'idp_metadata_error',
             ])),
         ]);
@@ -254,6 +272,10 @@ class WorkspaceSsoController extends Controller
             return back();
         }
 
+        if ($enabled) {
+            $this->mustBeAbleToGive($workspace, $model, $request->user(), 'enabled');
+            $model->answeredForBy($request->user(), afresh: true);
+        }
         $model->forceFill(['enabled' => $enabled])->save();
         Activity::record($workspace, $enabled ? 'sso.connection_enable' : 'sso.connection_disable', $model->name);
         Inertia::flash('toast', ['type' => 'success', 'message' => $enabled
@@ -420,6 +442,7 @@ class WorkspaceSsoController extends Controller
         ]);
         $group = trim($data['group']);
         $choice = $this->mappingRole($workspace, $data['role']);
+        $this->mustBeAbleToGiveJoinRoles($workspace, 'group');
 
         $taken = WorkspaceSsoRoleMapping::forWorkspace($workspace)->get()->contains(fn (WorkspaceSsoRoleMapping $m) => GroupRoles::key($m->group) === GroupRoles::key($group));
         if ($taken) {
@@ -442,6 +465,8 @@ class WorkspaceSsoController extends Controller
         $this->authorizeChange($workspace, 'role');
         abort_unless($mapping->workspace_id === $workspace->id, 404);
         $choice = $this->mappingRole($workspace, $request->validate(['role' => ['required', 'string']])['role']);
+        $this->mustBeAbleToGiveMapped($workspace, $mapping, 'change');
+        $this->mustBeAbleToGiveJoinRoles($workspace, 'role');
 
         if ($choice->matches($mapping->role, $mapping->custom_role_id)) {
             AuditContext::nothingChanged();
@@ -460,6 +485,8 @@ class WorkspaceSsoController extends Controller
     {
         Gate::authorize('manageSettings', $workspace);
         abort_unless($mapping->workspace_id === $workspace->id, 404);
+        $this->mustBeAbleToGiveMapped($workspace, $mapping, 'remove');
+        $this->mustBeAbleToGiveJoinRoles($workspace, 'role');
 
         $mapping->delete();
         Activity::record($workspace, 'sso.role_mapping_remove', $mapping->group);
@@ -667,6 +694,44 @@ class WorkspaceSsoController extends Controller
         }
 
         return $choice;
+    }
+
+    /**
+     * Nobody saves or turns on a connection that brings people in with more access than they have themselves.
+     */
+    private function mustBeAbleToGive(Workspace $workspace, WorkspaceSsoConnection $connection, User $actor, string $field): void
+    {
+        $joinAs = $connection->defaultRole();
+        if (! $workspace->canGrant($actor, $joinAs->permissions())) {
+            throw ValidationException::withMessages([$field => "People who sign in with {$connection->name} join as {$joinAs->label()}, which has more access than your role. Pick a lower default role, or ask someone with that access to make this change."]);
+        }
+    }
+
+    /**
+     * A mapping moves people off the role they would join with, and taking one away moves them back, so changing
+     * one takes a role that could give those roles too.
+     */
+    private function mustBeAbleToGiveJoinRoles(Workspace $workspace, string $field): void
+    {
+        $roles = WorkspaceSsoConnection::forWorkspace($workspace)->get()->map(fn (WorkspaceSsoConnection $c) => $c->setRelation('workspace', $workspace)->defaultRole())->all();
+        if (ScimUser::forWorkspace($workspace)->exists() || WorkspaceScimToken::forWorkspace($workspace)->active()->exists()) {
+            $roles[] = ScimMembership::defaultRole($workspace);
+        }
+        foreach ($roles as $role) {
+            if (! $workspace->canGrant(request()->user(), $role->permissions())) {
+                throw ValidationException::withMessages([$field => "People with no mapped group join as {$role->label()}, which has more access than your role, so you can’t change which groups get which roles."]);
+            }
+        }
+    }
+
+    private function mustBeAbleToGiveMapped(Workspace $workspace, WorkspaceSsoRoleMapping $mapping, string $doing): void
+    {
+        $custom = $mapping->custom_role_id === null ? null : $mapping->customRole;
+        $role = WorkspaceRole::tryFrom($mapping->role) ?? WorkspaceRole::Viewer;
+        $permissions = Workspace::permissionsFor($custom !== null ? WorkspaceRole::Viewer : $role, $custom);
+        if (! $workspace->canGrant(request()->user(), $permissions)) {
+            throw ValidationException::withMessages(['role' => "This group gets a role with access you don’t have, so you can’t {$doing} it."]);
+        }
     }
 
     private function connection(Workspace $workspace, string $uid): WorkspaceSsoConnection

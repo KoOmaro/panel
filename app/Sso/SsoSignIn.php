@@ -76,7 +76,9 @@ final class SsoSignIn
             || $user->passkeys()->exists()
             || $user->socialAccounts()->exists()
             || $user->ownedWorkspaces()->exists()
-            || SsoIdentity::query()->where('user_id', $user->id)->where('connection_id', '!=', $connection->id)->exists();
+            || SsoIdentity::query()->where('user_id', $user->id)->where('connection_id', '!=', $connection->id)->exists()
+            // Someone who already has more access here than the connection may give isn't handed over on its word alone.
+            || ! $connection->covers($connection->workspace->permissionsOf($user));
     }
 
     private static function checkUsable(WorkspaceSsoConnection $connection, SsoProfile $profile): void
@@ -227,6 +229,13 @@ final class SsoSignIn
                 throw new SsoException("You’re no longer in {$workspace->name}. Ask an admin there to invite you again.");
             }
 
+            if (! $connection->covers($choice->permissions())) {
+                throw new SsoException(
+                    "{$connection->name} can’t add people to {$workspace->name} as {$choice->label()}. Ask an admin there to check the connection.",
+                    'The connection was set up by someone with less access than that role has. Someone with that access can turn it off and on again.',
+                );
+            }
+
             DB::transaction(function () use ($workspace, $user, $choice): void {
                 $workspace->members()->attach($user, ['role' => $choice->role->value, 'custom_role_id' => $choice->custom?->id]);
                 $workspace->joinRequests()->where('user_id', $user->id)->pending()->get()->each->decide(WorkspaceJoinRequest::APPROVED, null);
@@ -244,6 +253,10 @@ final class SsoSignIn
             return;
         }
         if ($choice->matches($pivot->role, $pivot->custom_role_id)) {
+            return;
+        }
+        // Role sync moves nobody to or from a role with more access than the connection may give.
+        if (! $connection->covers($choice->permissions()) || ! $connection->covers($workspace->permissionsOf($user))) {
             return;
         }
 
