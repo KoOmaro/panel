@@ -18,6 +18,7 @@ use App\Support\Deploys\AppLimits;
 use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployOnPush;
+use App\Support\Deploys\HostControl;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\Sentry\SentryReleases;
@@ -193,6 +194,13 @@ class DaemonJobQueue
         }
         if ($hold && $secretEnv !== []) {
             throw new RuntimeException('A job with secrets is sent straight away, never held.');
+        }
+        // Every deploy is checked here, whatever queued it: a tool, a workflow step, a retry.
+        if ($kind === 'deploy') {
+            HostControl::guard($job, $service);
+        }
+        if ($then !== null && $then['kind'] === 'deploy') {
+            HostControl::guard($then['job'], $then['service']);
         }
 
         $session = AuditContext::viewAsSession($user);
@@ -405,6 +413,10 @@ class DaemonJobQueue
         if (($reason = self::needsPlan($job->machine, $job->kind, (array) ($command['job'] ?? []))) !== null
             || ($reason = AppNodes::copyRefusal($job->machine, $job->kind, (array) ($command['job'] ?? []), $job->service)) !== null) {
             throw new RuntimeException($reason);
+        }
+        // Sending a stack that controls its machine again can bring back one that was removed, with empty data.
+        if ($job->kind === 'deploy') {
+            HostControl::guard((array) ($command['job'] ?? []), $job->service);
         }
         $session = AuditContext::viewAsSession($user);
         $command['actor'] = self::actor($user, $session);
