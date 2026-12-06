@@ -161,6 +161,18 @@ class ProjectNetwork
         ];
     }
 
+    /**
+     * Ports a machine keeps for itself and never offers to a project's
+     * network: the system's own (below 1024), the proxy's admin API,
+     * Docker's API, and the ports ServerOS listens on.
+     */
+    private const array KEPT_PORTS = [2019, 2375, 2376, 8090, 47019];
+
+    public static function offers(int $port): bool
+    {
+        return $port >= 1024 && $port <= 65535 && ! in_array($port, self::KEPT_PORTS, true);
+    }
+
     /** @return Collection<int, array{port: int, target: string}> */
     private function exposed(ProjectMachine $member): Collection
     {
@@ -181,7 +193,7 @@ class ProjectNetwork
             ->map(fn (ProjectNode $resource) => $this->links->port($resource))
             // App copies here, for another machine's proxy.
             ->concat(AppNodes::exposedOn($member->project_id, $member->machine_id))
-            ->filter()
+            ->filter(fn (mixed $port) => is_int($port) && self::offers($port))
             ->unique()
             ->values()
             ->map(fn (int $port) => ['port' => $port, 'target' => "127.0.0.1:{$port}"]);

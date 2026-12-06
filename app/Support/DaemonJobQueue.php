@@ -11,9 +11,11 @@ use App\Models\DaemonRelease;
 use App\Models\DeploySource;
 use App\Models\ImpersonationView;
 use App\Models\Machine;
+use App\Models\ProjectNode;
 use App\Models\User;
 use App\Support\Audit\AuditContext;
 use App\Support\Deploys\AppDatabase;
+use App\Support\Deploys\AppDeploys;
 use App\Support\Deploys\AppLimits;
 use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
@@ -198,6 +200,7 @@ class DaemonJobQueue
         }
         // Every deploy is checked here, whatever queued it: a tool, a workflow step, a retry.
         if ($kind === 'deploy') {
+            self::keepResourceName($machine, $job, $service);
             HostControl::guard($job, $service);
         }
         if ($then !== null && $then['kind'] === 'deploy') {
@@ -417,6 +420,7 @@ class DaemonJobQueue
         }
         // Sending a stack that controls its machine again can bring back one that was removed, with empty data.
         if ($job->kind === 'deploy') {
+            self::keepResourceName($job->machine, (array) ($command['job'] ?? []), $job->service);
             HostControl::guard((array) ($command['job'] ?? []), $job->service);
         }
         $session = AuditContext::viewAsSession($user);
@@ -443,6 +447,25 @@ class DaemonJobQueue
         $this->recordActivity($job->machine, $user, $job->kind, $command['job'] ?? [], $job->service, ['retry' => true]);
 
         return $record;
+    }
+
+    /**
+     * A project's database or cache keeps its name: its port is offered to
+     * the project's network, so an app can't be deployed in its place.
+     *
+     * @param  array<array-key, mixed>  $job
+     *
+     * @throws RuntimeException
+     */
+    private static function keepResourceName(Machine $machine, array $job, ?string $service): void
+    {
+        $name = filled($service) ? (string) $service : (is_string($job['service'] ?? null) ? $job['service'] : '');
+        if ($name === '' || ! AppDeploys::isApp($job)) {
+            return;
+        }
+        if (ProjectNode::query()->where('machine_id', $machine->id)->where('name', $name)->where('kind', '!=', 'app')->exists()) {
+            throw new RuntimeException("{$name} is the name of a project’s database or service on {$machine->name}. Choose another name for this app.");
+        }
     }
 
     private const array MAPS = ['files', 'env'];
