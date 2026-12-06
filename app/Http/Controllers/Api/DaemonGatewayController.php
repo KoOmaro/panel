@@ -228,6 +228,10 @@ class DaemonGatewayController extends Controller
                         // The sites the machine's own web server configs serve, all of them.
                         $changes['traffic_sites'] = ExistingSites::stored($payload['traffic_sites']);
                     }
+                    if (is_array($payload['other'] ?? null)) {
+                        // What runs outside the services, measured beside them.
+                        $changes['other_processes'] = self::otherProcesses($payload['other']);
+                    }
                     if ($services !== []) {
                         $changes['service_stats'] = array_slice($services, 0, 200, true);
                         $this->recordServiceHistory($machine, $changes['service_stats']);
@@ -573,6 +577,34 @@ class DaemonGatewayController extends Controller
             'restarts' => $int('restarts'),
             'at' => $int('ts'),
         ];
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $other
+     * @return array{cpu: float, memUsed: int, processes: int, at: int, top: list<array{name: string, user: string, kernel: bool, cpu: float, memUsed: int, processes: int}>}
+     */
+    private static function otherProcesses(array $other): array
+    {
+        $usage = fn (array $from) => [
+            'cpu' => is_numeric($from['cpu_percent'] ?? null) ? round(max(0, min(100, (float) $from['cpu_percent'])), 2) : 0.0,
+            'memUsed' => is_numeric($from['mem_used'] ?? null) ? max(0, (int) $from['mem_used']) : 0,
+            'processes' => is_numeric($from['processes'] ?? null) ? max(0, (int) $from['processes']) : 0,
+        ];
+
+        $top = [];
+        foreach (array_slice(is_array($other['top'] ?? null) ? $other['top'] : [], 0, 30) as $group) {
+            if (! is_array($group) || ! is_string($group['name'] ?? null) || $group['name'] === '') {
+                continue;
+            }
+            $top[] = [
+                'name' => mb_substr($group['name'], 0, 64),
+                'user' => is_string($group['user'] ?? null) ? mb_substr($group['user'], 0, 64) : '',
+                'kernel' => ($group['kernel'] ?? false) === true,
+                ...$usage($group),
+            ];
+        }
+
+        return [...$usage($other), 'at' => now()->getTimestamp(), 'top' => $top];
     }
 
     public function closed(Request $request, string $uid): JsonResponse

@@ -14,6 +14,8 @@ import ToolbarButton from '@/components/dash/ToolbarButton.vue';
 import FilledIcon from '@/components/icons/FilledIcon.vue';
 import DeployWorkflowsMenu from '@/components/machines/DeployWorkflowsMenu.vue';
 import type { DaemonJob } from '@/components/machines/JobLogDialog.vue';
+import OtherProcessesTable from '@/components/machines/OtherProcessesTable.vue';
+import type { OtherProcesses } from '@/components/machines/OtherProcessesTable.vue';
 import ServicesTable from '@/components/machines/ServicesTable.vue';
 import type {
     ServiceGroup,
@@ -56,7 +58,10 @@ type JobFilter = 'all' | 'active' | 'done' | 'failed';
 type JobSort = 'newest' | 'oldest' | 'service';
 
 const props = defineProps<{
-    machine: Machine & { serviceStats?: Record<string, ServiceStat> };
+    machine: Machine & {
+        serviceStats?: Record<string, ServiceStat>;
+        otherProcesses?: OtherProcesses | null;
+    };
     services: NonNullable<Machine['inventory']>['services'];
     building: BuildingService[];
     jobs: DaemonJob[];
@@ -248,6 +253,11 @@ function serviceUrl(key: string): string {
                 }}
             </p>
         </section>
+
+        <OtherProcessesTable
+            v-if="machine.otherProcesses?.top.length"
+            :other="machine.otherProcesses"
+        />
 
         <section
             id="deployments"

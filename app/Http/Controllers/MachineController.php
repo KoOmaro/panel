@@ -78,6 +78,7 @@ class MachineController extends Controller
                 ...(new MachineResource($machine))->resolve(),
                 'firewall' => Firewall::view($machine),
                 'serviceStats' => (object) $machine->serviceStatsNow(),
+                'otherProcesses' => $machine->otherProcessesNow(),
                 'plannedMaintenance' => MaintenanceWindow::query()
                     ->where('machine_id', $machine->id)
                     ->whereIn('state', ['scheduled', 'active'])

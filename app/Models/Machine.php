@@ -61,6 +61,7 @@ use Illuminate\Support\Facades\Storage;
  * @property array{at?: int, sites?: list<array<string, mixed>>}|null $traffic_sites the sites its own nginx and Apache configs serve, as the daemon last reported them (ExistingSites)
  * @property list<string>|null $log_muted_services services whose log lines aren't kept, by ServiceLabels::identity()
  * @property array<string, array<string, int|float|null>>|null $service_stats
+ * @property array{cpu: float, memUsed: int, processes: int, at: int, top: list<array{name: string, user: string, kernel: bool, cpu: float, memUsed: int, processes: int}>}|null $other_processes what runs outside its services, from daemons that report it
  * @property list<array{mount: string, used: int, total: int}>|null $disks
  * @property int|null $disk_percent
  * @property float|null $load_1 load average over 1, 5 and 15 minutes, as last reported
@@ -94,6 +95,9 @@ class Machine extends Model
 {
     /** The reverse proxies a deploy can pick, by name, with how people write them. */
     public const PROXIES = ['caddy' => 'Caddy', 'nginx' => 'nginx', 'apache' => 'Apache', 'traefik' => 'Traefik', 'none' => 'None'];
+
+    /** How long a reading of what runs outside the services is shown for. */
+    public const OTHER_PROCESSES_FRESH_SECS = 120;
 
     /** @use HasFactory<MachineFactory> */
     use HasFactory;
@@ -145,6 +149,7 @@ class Machine extends Model
             'traffic' => 'array',
             'traffic_sites' => 'array',
             'service_stats' => 'array',
+            'other_processes' => 'array',
             'disks' => 'array',
             'load_1' => 'float',
             'load_5' => 'float',
@@ -288,6 +293,22 @@ class Machine extends Model
             fn (array $stat) => [...$stat, 'cpu' => null, 'memUsed' => null, 'pids' => null, 'netRx' => null, 'netTx' => null],
             $stats,
         );
+    }
+
+    /**
+     * What is using the machine outside its services, while that is still
+     * fresh: nothing once it stops reporting or the daemon stops sending it.
+     *
+     * @return array{cpu: float, memUsed: int, processes: int, at: int, top: list<array{name: string, user: string, kernel: bool, cpu: float, memUsed: int, processes: int}>}|null
+     */
+    public function otherProcessesNow(): ?array
+    {
+        $other = $this->other_processes;
+        if ($other === null || ! $this->isReporting() || $other['at'] < now()->getTimestamp() - self::OTHER_PROCESSES_FRESH_SECS) {
+            return null;
+        }
+
+        return $other;
     }
 
     /**
