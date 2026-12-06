@@ -5,6 +5,8 @@ namespace App\Sso\Http;
 use App\Enums\WorkspaceRole;
 use App\Http\Controllers\Controller;
 use App\Models\Activity;
+use App\Models\McpOAuthCode;
+use App\Models\McpToken;
 use App\Models\User;
 use App\Models\Workspace;
 use App\Models\WorkspaceEmailDomain;
@@ -422,6 +424,16 @@ class WorkspaceSsoController extends Controller
         }
 
         $workspace->forceFill(['require_sso' => $require])->save();
+        if ($require) {
+            // Apps connected before the rule were approved by sessions it would now turn away.
+            McpToken::query()->active()
+                ->where('workspace_id', $workspace->id)
+                ->where('kind', 'oauth')
+                ->where('user_id', '!=', $workspace->owner_id)
+                ->get()
+                ->each(fn (McpToken $token) => $token->revoke());
+            McpOAuthCode::query()->where('workspace_id', $workspace->id)->where('user_id', '!=', $workspace->owner_id)->whereNull('used_at')->delete();
+        }
         Activity::record($workspace, $require ? 'sso.require_on' : 'sso.require_off');
         Inertia::flash('toast', ['type' => 'success', 'message' => $require
             ? 'SSO is now required.'
