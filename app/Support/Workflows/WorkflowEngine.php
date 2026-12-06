@@ -19,6 +19,7 @@ use App\Notifications\WorkflowMessage;
 use App\Support\Audit\AuditContext;
 use App\Support\Backups\BackupRunner;
 use App\Support\DaemonJobQueue;
+use App\Support\Deploys\HostControl;
 use App\Support\Edition;
 use App\Support\Extensions\Extensions;
 use App\Support\GitHub\GitHubApp;
@@ -79,6 +80,8 @@ class WorkflowEngine
             'user_id' => $user?->id,
             'impersonation_session_id' => AuditContext::viewAsSession($user),
             'state' => 'running',
+            // Started through a connection that can't run commands, it deploys nothing that controls a machine.
+            'host_control' => $workflow->host_control && HostControl::allowed(),
             'trigger' => ['kind' => $kind, 'summary' => mb_substr($summary, 0, 200), 'data' => $data],
             'graph' => $workflow->graph,
             'steps' => [],
@@ -266,7 +269,8 @@ class WorkflowEngine
         $rules = (array) ($node['rules'] ?? []);
         $workflow = $run->workflow;
 
-        return AuditContext::within(['via' => 'workflow', 'workflow' => $workflow->name, 'run' => $run->id], fn (): array => match ($node['kind']) {
+        // A run keeps the access it started with: what it deploys is held to it in the job queue (HostControl).
+        return HostControl::within($run->host_control, fn (): array => AuditContext::within(['via' => 'workflow', 'workflow' => $workflow->name, 'run' => $run->id], fn (): array => match ($node['kind']) {
             'trigger' => ['state' => 'succeeded', 'message' => $run->trigger['summary']],
             'redeploy' => $this->redeploy($run, $node, $rules),
             'release' => $this->release($run, $node, $rules),
@@ -283,7 +287,7 @@ class WorkflowEngine
             'wait' => ['state' => 'waiting', 'until' => now()->getTimestamp() + 60 * max(1, min(1440, (int) ($rules['minutes'] ?? 1))), 'message' => 'Waiting '.max(1, (int) ($rules['minutes'] ?? 1)).' min'],
             'branch' => $this->branch($run, $rules),
             default => ['state' => 'failed', 'message' => "{$workflow->name} has a step this version doesn’t know."],
-        });
+        }));
     }
 
     /** @param  array<string, mixed>  $node */
@@ -412,6 +416,11 @@ class WorkflowEngine
         $pushed = self::pushedCommit($last->command['job'] ?? [], (array) ($run->trigger['data'] ?? []));
         if ($pushed !== null) {
             $job = [...$last->command['job'], 'commit' => $pushed];
+            // Only a push GitHub told the panel about names a commit for an app that
+            // controls its machine: a webhook's or a test run's commit is anyone's.
+            if (HostControl::of($job) !== null && ($run->trigger['kind'] ?? null) !== 'git.push') {
+                return ['state' => 'failed', 'message' => "{$service} can control Docker on {$machine->name} (root access), so a workflow deploys a new commit of it only when it starts from a push to its repository."];
+            }
 
             return $this->sent($run, $node, fn () => $this->queue->deploy($machine, $user, $job), 'Deploying '.substr($pushed, 0, 7)." of {$service} on {$machine->name}");
         }
@@ -1045,7 +1054,7 @@ class WorkflowEngine
             return ['state' => 'failed', 'message' => "{$from->name} wasn’t copied from {$to->name}, or the other way round, so their apps don’t pair up."];
         }
 
-        ['deployed' => $deploys, 'blocked' => $blocked] = $this->environments->promote($from, $to, $user);
+        ['deployed' => $deploys, 'blocked' => $blocked] = $this->environments->promote($from, $to, $user, unattended: true);
         if ($blocked !== []) {
             return ['state' => 'failed', 'message' => 'Nothing was promoted. '.collect($blocked)->map(fn (string $why, string $app) => "{$app}: {$why}")->implode(' ')];
         }
