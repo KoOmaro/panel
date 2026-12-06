@@ -19,6 +19,7 @@ use App\Support\Deploys\AppNodes;
 use App\Support\Deploys\AppScaling;
 use App\Support\Deploys\DeployOnPush;
 use App\Support\Deploys\HostControl;
+use App\Support\Deploys\SettingNames;
 use App\Support\GitHub\GitHubApp;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\Sentry\SentryReleases;
@@ -744,6 +745,10 @@ class DaemonJobQueue
         }
         if ($secretEnv !== []) {
             $command['job']['env'] = [...(array) ($command['job']['env'] ?? []), ...$secretEnv];
+        }
+
+        if (is_array($command['job'] ?? null)) {
+            $command['job'] = SettingNames::strip($command['job']);
         }
 
         try {
