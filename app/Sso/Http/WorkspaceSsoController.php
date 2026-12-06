@@ -584,8 +584,7 @@ class WorkspaceSsoController extends Controller
         foreach (['idp_sso_url' => 'The sign-in URL needs to start with https://.', 'idp_slo_url' => 'The logout URL needs to start with https://.'] as $field => $message) {
             if (array_key_exists($field, $data)) {
                 $value = trim((string) $data[$field]);
-                $scheme = strtolower((string) parse_url($value, PHP_URL_SCHEME));
-                if ($value !== '' && ! ($scheme === 'https' || ($scheme === 'http' && config('sso.allow_insecure_urls')))) {
+                if ($value !== '' && ! SsoHttp::isBrowserSafe($value)) {
                     throw ValidationException::withMessages([$field => $message]);
                 }
                 $connection->{$field} = $value ?: null;

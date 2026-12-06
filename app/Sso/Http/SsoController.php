@@ -258,11 +258,21 @@ class SsoController extends Controller
             }
         }, 'saml');
 
-        $answer = $this->samlLogout->answer($model, $message['id'], $message['relayState'], $message['binding']);
+        // The sessions end whatever state the connection is in. Only a connection in use sends the browser back to its provider.
+        $answer = $model->enabled && $model->workspace->hasSso()
+            ? $this->samlLogout->answer($model, $message['id'], $message['relayState'], $message['binding'])
+            : null;
 
         return match (true) {
             isset($answer['redirect']) => redirect()->away($answer['redirect']),
-            isset($answer['html']) => response($answer['html'], 200, ['Content-Type' => 'text/html; charset=utf-8', 'Cache-Control' => 'no-store']),
+            isset($answer['html'], $answer['nonce'], $answer['origin']) => response($answer['html'], 200, [
+                'Content-Type' => 'text/html; charset=utf-8',
+                'Cache-Control' => 'no-store',
+                'Content-Security-Policy' => "default-src 'none'; script-src 'nonce-{$answer['nonce']}'; form-action {$answer['origin']}; base-uri 'none'; frame-ancestors 'none'",
+                'X-Content-Type-Options' => 'nosniff',
+                'X-Frame-Options' => 'DENY',
+                'Referrer-Policy' => 'no-referrer',
+            ]),
             default => redirect()->to(WorkspaceSsoConnection::rootUrl(route('login', absolute: false))),
         };
     }
