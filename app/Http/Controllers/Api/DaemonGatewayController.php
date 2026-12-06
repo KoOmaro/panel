@@ -31,6 +31,7 @@ use App\Support\Logs\LogIngest;
 use App\Support\Logs\LogSkipRules;
 use App\Support\Machines\CloudflareTunnel;
 use App\Support\Machines\DaemonUpdateNotices;
+use App\Support\Machines\InventoryShape;
 use App\Support\Machines\MachineDisks;
 use App\Support\Machines\MachineMetadata;
 use App\Support\Machines\MachineVitals;
@@ -238,7 +239,9 @@ class DaemonGatewayController extends Controller
                     }
                     break;
                 case 'inventory':
-                    if (! isset($payload['services']) || ! is_array($payload['services']) || ! isset($payload['listeners']) || ! is_array($payload['listeners'])) {
+                    // Kept as the protocol says it is, whatever was sent: everything that reads an inventory relies on its shape.
+                    $payload = InventoryShape::clean($payload);
+                    if ($payload === null) {
                         return response()->json(['error' => 'Invalid inventory report.', 'code' => 'inventory_invalid'], 422);
                     }
                     if (($payload['scanned_at'] ?? 0) >= ($machine->inventory_scanned_at === null ? 0 : $machine->inventory_scanned_at->timestamp)) {
