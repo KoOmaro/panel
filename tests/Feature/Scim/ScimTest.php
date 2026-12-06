@@ -881,3 +881,77 @@ test('extension attributes are selected, excluded and removed one by one or whol
         ->assertOk()
         ->assertJsonMissingPath('emails');
 });
+
+test('provisioning an address whose account never confirmed it removes every way in to that account first', function () {
+    $workspace = scimWorkspace();
+    $secret = scimSecret($workspace);
+    $elsewhere = Workspace::factory()->create();
+    $early = User::factory()->unverified()->create(['email' => 'newhire@acme.com', 'password' => 'correct horse battery staple']);
+    $early->socialAccounts()->create(['provider' => 'github', 'provider_id' => 'gh-mallory', 'email' => 'mallory@evil.example']);
+    $elsewhere->members()->attach($early, ['role' => 'admin']);
+    [$key] = McpToken::issueKey($elsewhere, $early, 'Planted', ['read']);
+
+    // Whoever made it is signed in when the directory provisions the address.
+    $this->post('/login', ['email' => 'newhire@acme.com', 'password' => 'correct horse battery staple']);
+    $this->assertAuthenticatedAs($early);
+    $browser = session()->all();
+    auth('web')->forgetUser();
+    session()->flush();
+
+    scimCall('POST', scimUrl($workspace, '/Users'), $secret, oktaUser('newhire@acme.com', 'New', 'Hire'))->assertCreated();
+
+    $early->refresh();
+    expect($workspace->hasMember($early))->toBeTrue()
+        ->and($early->email_verified_at)->not->toBeNull()
+        ->and($early->password_set_at)->toBeNull()
+        ->and($early->socialAccounts()->count())->toBe(0)
+        ->and($key->fresh()->revoked_at)->not->toBeNull()
+        ->and(Activity::query()->where('workspace_id', $workspace->id)->where('action', 'scim.account_reclaimed')->exists())->toBeTrue()
+        ->and(ActivityLine::describe(new Activity(['action' => 'scim.account_reclaimed', 'meta' => []]), true)['verb'])->toBe('removed every sign-in method from');
+
+    // The password no longer works, and the session from before can't move the account to another address.
+    $this->post('/login', ['email' => 'newhire@acme.com', 'password' => 'correct horse battery staple']);
+    $this->assertGuest();
+    foreach ($browser as $name => $value) {
+        session()->put($name, $value);
+    }
+    auth('web')->forgetUser();
+    $this->patch('/settings/profile', ['name' => 'x', 'email' => 'someone@elsewhere.example', 'current_password' => 'correct horse battery staple'])->assertRedirect();
+    $this->assertGuest();
+    expect($early->fresh()->email)->toBe('newhire@acme.com');
+});
+
+test('an unconfirmed account that SCIM can’t speak for is a conflict, not a member', function (string $case) {
+    $workspace = scimWorkspace();
+    $secret = scimSecret($workspace);
+    $email = $case === 'outside the verified domains' ? 'contractor@elsewhere.example' : 'boss@acme.com';
+    $existing = User::factory()->unverified()->create(['email' => $email]);
+    if ($case === 'an install admin') {
+        $existing->forceFill(['is_admin' => true])->save();
+    } else {
+        // Already a member, so the domain rule alone would let the address through.
+        $workspace->members()->attach($existing, ['role' => 'viewer']);
+    }
+
+    scimCall('POST', scimUrl($workspace, '/Users'), $secret, oktaUser($email))
+        ->assertStatus(409)
+        ->assertJsonPath('scimType', 'uniqueness');
+
+    expect(ScimUser::forWorkspace($workspace)->count())->toBe(0)
+        ->and($existing->fresh()->email_verified_at)->toBeNull()
+        ->and($existing->fresh()->sessions_ended_at)->toBeNull()
+        ->and($workspace->roleOf($existing)?->value)->toBe($case === 'an install admin' ? null : 'viewer');
+})->with(['outside the verified domains', 'an install admin']);
+
+test('provisioning a confirmed account leaves its sign-in methods alone', function () {
+    $workspace = scimWorkspace();
+    $existing = User::factory()->create(['email' => 'ada@acme.com']);
+    $existing->socialAccounts()->create(['provider' => 'github', 'provider_id' => 'gh-ada', 'email' => 'ada@acme.com']);
+
+    scimCall('POST', scimUrl($workspace, '/Users'), scimSecret($workspace), oktaUser())->assertCreated();
+
+    expect($workspace->hasMember($existing))->toBeTrue()
+        ->and($existing->fresh()->password_set_at)->not->toBeNull()
+        ->and($existing->socialAccounts()->count())->toBe(1)
+        ->and($existing->fresh()->sessions_ended_at)->toBeNull();
+});
