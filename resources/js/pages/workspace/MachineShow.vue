@@ -39,7 +39,7 @@ import type {
     MachineTraffic,
     UsagePoint,
 } from '@/components/machines/MachineOverview.vue';
-import type { OtherProcesses } from '@/components/machines/OtherProcessesTable.vue';
+import type { OtherProcesses } from '@/components/machines/serviceFormat';
 import MachineServicesTab from '@/components/machines/MachineServicesTab.vue';
 import type { ScheduledTask } from '@/components/machines/MachineServicesTab.vue';
 import MachineUpdatesTab from '@/components/machines/MachineUpdatesTab.vue';
