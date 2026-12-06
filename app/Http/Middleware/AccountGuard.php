@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Support\Admin\Impersonation;
+use App\Support\Audit\AuditContext;
 use App\Support\Auth\SessionCutoff;
 use App\Support\Extensions\Extensions;
 use Closure;
@@ -67,6 +68,8 @@ class AccountGuard
         }
 
         if ($user !== null && ! Impersonation::active($request) && SessionCutoff::ended($request, $user)) {
+            AuditContext::nothingChanged();
+
             return $this->signOut($request, 'You were signed out everywhere. Sign in again.', 401);
         }
 

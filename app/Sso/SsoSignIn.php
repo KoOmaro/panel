@@ -10,6 +10,7 @@ use App\Models\Workspace;
 use App\Models\WorkspaceJoinRequest;
 use App\Sso\Models\SsoIdentity;
 use App\Sso\Models\WorkspaceSsoConnection;
+use App\Support\Auth\WaysIn;
 use App\Support\Workspaces\RoleChoice;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -159,11 +160,17 @@ final class SsoSignIn
         }
 
         $user = User::query()->whereRaw('lower(email) = ?', [$profile->email])->first();
-        if ($user !== null && $connection->identities()->where('user_id', $user->id)->exists()) {
-            throw self::linkedElsewhere($connection);
-        }
-        if ($user !== null && self::needsProof($user, $connection)) {
-            throw new SsoLinkRequired($user);
+        if ($user !== null && $user->email_verified_at === null) {
+            $this->reclaim($connection, $user);
+        } elseif ($user !== null) {
+            if ($connection->identities()->where('user_id', $user->id)->exists()) {
+                throw self::linkedElsewhere($connection);
+            }
+            if (self::needsProof($user, $connection)) {
+                throw new SsoLinkRequired($user);
+            }
+            // Nothing to prove with, so nothing else should be signed in to it either.
+            $user->signOutEverywhere();
         }
 
         $user ??= $this->createUser($profile);
@@ -179,6 +186,22 @@ final class SsoSignIn
         ]);
 
         return $user;
+    }
+
+    /**
+     * An account on this address that never confirmed it. The company's identity provider, on a
+     * domain the company proved, says who owns the address, so whoever set the account up loses
+     * every way in to it (a password or passkey of theirs proves nothing about the address) and
+     * the person signing in takes it over.
+     */
+    private function reclaim(WorkspaceSsoConnection $connection, User $user): void
+    {
+        if ($user->is_admin) {
+            throw new SsoException('There’s already an account with this email, and its email was never confirmed. Confirm it from that account first, then sign in with SSO.');
+        }
+
+        WaysIn::clear($user, 'sso', password: true);
+        Activity::record($connection->workspace, 'sso.account_reclaimed', $connection->name, user: $user, meta: ['email' => $user->email]);
     }
 
     private function createUser(SsoProfile $profile): User
