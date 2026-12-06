@@ -55,6 +55,7 @@ use Illuminate\Support\Str;
  * @property int|null $default_custom_role_id
  * @property string $group_attribute
  * @property bool $sync_roles
+ * @property bool $shared_redirect_uri
  * @property CarbonImmutable|null $tested_at
  * @property CarbonImmutable|null $last_used_at
  * @property CarbonImmutable|null $created_at
@@ -94,6 +95,7 @@ class WorkspaceSsoConnection extends Model
             'idp_metadata_refreshed_at' => 'datetime',
             'allow_idp_initiated' => 'boolean',
             'sync_roles' => 'boolean',
+            'shared_redirect_uri' => 'boolean',
             'tested_at' => 'datetime',
             'last_used_at' => 'datetime',
         ];
@@ -198,9 +200,21 @@ class WorkspaceSsoConnection extends Model
         return RoleChoice::of($role, null);
     }
 
+    // The address every connection once shared. Only connections made before each had its own still use it.
     public static function redirectUri(): string
     {
         return self::rootUrl('/sso/callback');
+    }
+
+    // A provider only sends codes to addresses registered for its client, so a code can't land on another connection's callback.
+    public function ownRedirectUri(): string
+    {
+        return self::rootUrl("/sso/callback/{$this->uid}");
+    }
+
+    public function currentRedirectUri(): string
+    {
+        return $this->shared_redirect_uri ? self::redirectUri() : $this->ownRedirectUri();
     }
 
     public static function startUrl(Workspace $workspace): string
@@ -291,6 +305,8 @@ class WorkspaceSsoConnection extends Model
             'spEntityId' => $this->spEntityId(),
             'metadataUrl' => $this->metadataUrl(),
             'slsUrl' => $this->slsUrl(),
+            'redirectUri' => $this->ownRedirectUri(),
+            'sharedRedirectUri' => $this->shared_redirect_uri,
             'startUrl' => $this->connectionStartUrl(),
             'testUrl' => $this->connectionStartUrl().'&test=1',
             'idpSloUrl' => $this->idp_slo_url,

@@ -14,6 +14,7 @@ final class SsoSignInHooks extends SignInHooks
     {
         return [
             'sso.callback' => 'sso',
+            'sso.callback.connection' => 'sso',
             'sso.saml.finish' => 'sso',
             'sso.link.password' => 'sso',
             'sso.link.code' => 'sso',

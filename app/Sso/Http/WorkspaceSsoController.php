@@ -195,6 +195,10 @@ class WorkspaceSsoController extends Controller
             return back();
         }
 
+        // A connection pointed at another provider or client is set up again there, with its own redirect URI.
+        if ($model->isDirty(['issuer', 'client_id'])) {
+            $model->shared_redirect_uri = false;
+        }
         $identity = ['issuer', 'client_id', 'client_secret', 'idp_entity_id', 'idp_sso_url', 'idp_certificates', 'want_assertions_signed', 'sign_requests', 'require_encrypted_assertions'];
         $changed = array_keys($model->getDirty());
         if (array_intersect($changed, $identity) !== []) {
@@ -217,7 +221,7 @@ class WorkspaceSsoController extends Controller
 
         Activity::record($workspace, 'sso.connection_update', $model->name, meta: [
             'changed' => array_values(array_diff($changed, [
-                'discovery', 'discovery_fetched_at', 'jwks', 'jwks_fetched_at', 'sp_private_key', 'sp_certificate',
+                'discovery', 'discovery_fetched_at', 'jwks', 'jwks_fetched_at', 'sp_private_key', 'sp_certificate', 'shared_redirect_uri',
                 'sp_encryption_certificate', 'sp_encryption_private_key', 'tested_at', 'idp_metadata_refreshed_at', 'idp_metadata_error',
             ])),
         ]);
