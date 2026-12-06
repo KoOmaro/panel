@@ -59,6 +59,7 @@ use Illuminate\Support\Str;
  * @property bool $sync_roles
  * @property bool $shared_redirect_uri
  * @property list<string>|null $ceiling
+ * @property list<string>|null $proved_trust
  * @property CarbonImmutable|null $tested_at
  * @property CarbonImmutable|null $last_used_at
  * @property CarbonImmutable|null $created_at
@@ -100,6 +101,7 @@ class WorkspaceSsoConnection extends Model
             'sync_roles' => 'boolean',
             'shared_redirect_uri' => 'boolean',
             'ceiling' => 'array',
+            'proved_trust' => 'array',
             'tested_at' => 'datetime',
             'last_used_at' => 'datetime',
         ];
