@@ -23,6 +23,7 @@ use App\Support\Deploys\DeployOnPush;
 use App\Support\Deploys\HostControl;
 use App\Support\Deploys\SettingNames;
 use App\Support\GitHub\GitHubApp;
+use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Integrations\GitLab\GitLabRepositories;
 use App\Support\Integrations\OpenBao\SecretReferences;
 use App\Support\Integrations\Sentry\SentryReleases;
@@ -832,6 +833,10 @@ class DaemonJobQueue
         }
 
         try {
+            // Asked of every deploy however it's sent (queued, retried, or released after waiting), so none gives a domain to an app whose database is copying.
+            if (($refused = DokployData::refusal($machine, $record->kind, is_array($command['job'] ?? null) ? $command['job'] : [])) !== null) {
+                throw new RuntimeException($refused);
+            }
             $command = $this->withRegistryLogins($machine, $this->withRepoToken($machine, self::withMaps($command)));
             // OpenBao's one-time tokens last, right before the job goes: one minted for a deploy refused above would never be used.
             // withMaps again, so settings that were all references still go as an empty map.

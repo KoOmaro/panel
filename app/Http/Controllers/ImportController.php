@@ -10,6 +10,7 @@ use App\Models\Workspace;
 use App\Support\Audit\Audited;
 use App\Support\Imports\Dokploy\DokployApi;
 use App\Support\Imports\Dokploy\DokployBundle;
+use App\Support\Imports\Dokploy\DokployData;
 use App\Support\Imports\Dokploy\DokployMove;
 use App\Support\Imports\Imports;
 use Illuminate\Http\RedirectResponse;
@@ -87,6 +88,7 @@ class ImportController extends Controller
             'summary' => Imports::present($import),
             'preview' => fn () => Imports::preview($import),
             'moves' => fn () => Imports::moves($import),
+            'canCopyData' => DokployData::enabled(),
             'machines' => $workspace->machines()->orderBy('name')->get(['id', 'name'])
                 ->map(fn (Machine $machine) => ['id' => $machine->id, 'name' => $machine->name])->values(),
         ]);
@@ -187,10 +189,42 @@ class ImportController extends Controller
     }
 
     #[Audited]
+    public function copyData(Request $request, Workspace $workspace, Import $import, DokployData $data): RedirectResponse
+    {
+        abort_unless(DokployData::enabled(), 404);
+        $this->owned($workspace, $import);
+        Gate::authorize('manageSettings', $workspace);
+        // It runs in containers on the machine, which takes what managing machines does.
+        Gate::authorize('manageMachines', $workspace);
+        if (! $import->items()->where('state', 'done')->whereNotNull('service')->exists()) {
+            throw ValidationException::withMessages(['import' => __('Move the services first, then copy their data.')]);
+        }
+
+        try {
+            $started = $data->start($import, $request->user());
+        } catch (\RuntimeException $e) {
+            throw ValidationException::withMessages(['import' => $e->getMessage()]);
+        }
+        if ($started === 0) {
+            // Each database's row says why: skipped, already copying, or what's missing.
+            throw ValidationException::withMessages(['import' => __('No copy started. Each database’s row says why.')]);
+        }
+        Activity::record($workspace, 'import.copy', $import->label, $import->machine, meta: ['databases' => $started]);
+
+        return back();
+    }
+
+    #[Audited]
     public function destroy(Workspace $workspace, Import $import): RedirectResponse
     {
         $this->owned($workspace, $import);
         Gate::authorize('manageSettings', $workspace);
+        // Its items are what lets go of a Dokploy container a copy adopted: deleted, it would stay ServerOS's.
+        // Without its machine, there's nothing left to let go of.
+        if ($import->items()->where(fn ($q) => $q->whereIn('data_state', DokployData::BUSY)
+            ->when($import->machine_id !== null, fn ($q) => $q->orWhereNotNull('data_adopted')))->exists()) {
+            throw ValidationException::withMessages(['import' => __('Wait until its data has copied and ServerOS has let go of Dokploy’s database containers, then discard it.')]);
+        }
 
         $import->delete();
         Activity::record($workspace, 'import.delete', $import->label);
