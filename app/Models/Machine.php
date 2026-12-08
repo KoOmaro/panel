@@ -47,6 +47,8 @@ use Illuminate\Support\Facades\Storage;
  * @property bool $policy_pending its policy couldn't reach the daemon yet: sent when it next says hello
  * @property int|null $backup_destination_id
  * @property string $backup_schedule off, daily or weekly
+ * @property int $backup_keep how many backups of each service it keeps to restore from
+ * @property array<string, int>|null $backup_kept_from per service, the oldest backup id still on it when backup_keep last went up
  * @property array<string, mixed>|null $facts
  * @property array<string, mixed>|null $inventory
  * @property array<string, string>|null $service_labels names given to services in the panel
@@ -133,6 +135,8 @@ class Machine extends Model
         return [
             'environment' => MachineEnvironment::class,
             'last_backup_at' => 'datetime',
+            'backup_keep' => 'integer',
+            'backup_kept_from' => 'array',
             'last_seen_at' => 'datetime',
             'connected_at' => 'datetime',
             'disconnected_at' => 'datetime',
