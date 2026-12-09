@@ -568,7 +568,7 @@ class DaemonJobQueue
             return [$command, null];
         }
         if (! self::canFetchSecrets($machine)) {
-            throw new RuntimeException('This machine’s daemon can’t fetch secrets from OpenBao yet. Update it, then deploy again.');
+            throw new RuntimeException(self::whyNoSecrets($machine));
         }
         $fetched = (new SecretReferences)->forDeploy($machine->workspace, $env);
         $command['job']['env'] = $fetched['env'];
@@ -605,6 +605,25 @@ class DaemonJobQueue
     public static function canFetchSecrets(Machine $machine): bool
     {
         return $machine->deploy_secrets;
+    }
+
+    /**
+     * Why a machine isn't sent secrets. The gateway passes the daemon's
+     * hello on, and one older than deploy_secrets drops it, so a missing
+     * deploy_secrets can be either side. With the first daemon release that
+     * says it set (DAEMON_DEPLOY_SECRETS_SINCE), a daemon at or past it
+     * points at the gateway. Otherwise the panel can't tell, and says both.
+     */
+    private static function whyNoSecrets(Machine $machine): string
+    {
+        $since = config('daemon.deploy_secrets_since');
+        if (! is_string($since) || $since === '' || ! self::versionKnown($machine)) {
+            return __('This machine’s daemon, or the gateway between it and ServerOS, is too old to fetch secrets from OpenBao. Update whichever is older, then deploy again.');
+        }
+
+        return self::atLeast($machine, $since)
+            ? __('This machine’s daemon can fetch secrets from OpenBao, but the gateway between it and ServerOS is older and leaves that out. Update the gateway, then deploy again.')
+            : __('This machine’s daemon can’t fetch secrets from OpenBao yet. Update it, then deploy again.');
     }
 
     public static function canFetchPrivate(Machine $machine): bool
@@ -823,6 +842,13 @@ class DaemonJobQueue
         $latest = DaemonRelease::latest('stable', 'amd64')?->version;
 
         return $latest !== null && DaemonRelease::compare($latest, (string) config('daemon.inspect_since')) >= 0;
+    }
+
+    private static function versionKnown(Machine $machine): bool
+    {
+        $version = ltrim((string) $machine->daemon_version, 'v');
+
+        return str_ends_with($version, '-local') || preg_match('/^\d+\.\d+\.\d+/', $version) === 1;
     }
 
     private static function atLeast(Machine $machine, string $since): bool
