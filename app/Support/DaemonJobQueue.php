@@ -200,6 +200,10 @@ class DaemonJobQueue
         if ($hold && $secretEnv !== []) {
             throw new RuntimeException('A job with secrets is sent straight away, never held.');
         }
+        if (($reason = self::fieldRefusal($machine, $kind, $job)) !== null
+            || ($then !== null && ($reason = self::fieldRefusal($machine, $then['kind'], $then['job'])) !== null)) {
+            throw new RuntimeException($reason);
+        }
         // Every deploy is checked here, whatever queued it: a tool, a workflow step, a retry.
         if ($kind === 'deploy') {
             self::keepResourceName($machine, $job, $service);
@@ -677,6 +681,103 @@ class DaemonJobQueue
         $since = config('daemon.multi_server_since');
 
         return is_string($since) && $since !== '' && self::atLeast($machine, $since);
+    }
+
+    /** Whether the daemon can serve a scaled app's domains on secondary or edge machines. */
+    public static function canRunMultiEntry(Machine $machine): bool
+    {
+        $since = config('daemon.multi_entry_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
+    }
+
+    /** Whether the daemon can scale a named service inside a Compose app. */
+    public static function canScaleCompose(Machine $machine): bool
+    {
+        $since = config('daemon.compose_scaling_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
+    }
+
+    /** Whether the daemon mounts a volume read-only (`read_only` on a deploy's volumes). */
+    public static function canMountReadOnly(Machine $machine): bool
+    {
+        $since = config('daemon.read_only_volumes_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
+    }
+
+    /** Whether the daemon runs copies of an app whose read-write volumes are on shared storage (`shared_storage`). */
+    public static function canShareStorage(Machine $machine): bool
+    {
+        $since = config('daemon.shared_storage_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
+    }
+
+    /** Whether the daemon takes part in a coordinated rollout, `retire` with `rollback` included. */
+    public static function canCoordinateRollout(Machine $machine): bool
+    {
+        $since = config('daemon.coordinated_rollout_since');
+
+        return is_string($since) && $since !== '' && self::atLeast($machine, $since);
+    }
+
+    /**
+     * The gate, and both refusals, for each feature a job field carries: one
+     * for while no daemon release has it (updating can't help), one for a
+     * machine whose daemon is older than the release that does.
+     *
+     * @var array<string, array{0: string, 1: string, 2: string}>
+     */
+    private const array FIELD_FEATURES = [
+        'read_only_volumes' => ['daemon.read_only_volumes_since', 'Read-only volumes aren’t available yet: no ServerOS daemon release has them.', ':machine’s daemon can’t mount a volume read-only yet. It updates itself, or run “sudo serverosd update” on the server.'],
+        'shared_storage' => ['daemon.shared_storage_since', 'Copies on shared storage aren’t available yet: no ServerOS daemon release has them.', ':machine’s daemon can’t run copies on shared storage yet. It updates itself, or run “sudo serverosd update” on the server.'],
+        'coordinated_rollout' => ['daemon.coordinated_rollout_since', 'Staging a release on every machine first isn’t available yet: no ServerOS daemon release has it.', ':machine’s daemon can’t take a staged release back yet. It updates itself, or run “sudo serverosd update” on the server.'],
+        'multi_entry' => ['daemon.multi_entry_since', 'Serving an app from other machines isn’t available yet: no ServerOS daemon release has it.', ':machine’s daemon can’t serve another machine’s app yet. It updates itself, or run “sudo serverosd update” on the server.'],
+    ];
+
+    /**
+     * Why this machine can't use a feature a job field carries
+     * (FIELD_FEATURES), in the reader's language, or null when it can.
+     */
+    public static function featureRefusal(Machine $machine, string $feature): ?string
+    {
+        [$key, $unreleased, $outdated] = self::FIELD_FEATURES[$feature];
+        $since = config($key);
+        if (! is_string($since) || $since === '') {
+            return (string) __($unreleased);
+        }
+
+        return self::atLeast($machine, $since) ? null : (string) __($outdated, ['machine' => $machine->name]);
+    }
+
+    /**
+     * Why a job can't go to this machine because it carries a field its
+     * daemon doesn't have yet, or null. A daemon ignores a field it doesn't
+     * know, so the job would do something else than asked: a read-only
+     * volume mounted writable, a retire that stops the live release.
+     *
+     * @param  array<string, mixed>  $job
+     */
+    public static function fieldRefusal(Machine $machine, string $kind, array $job): ?string
+    {
+        $volumes = is_array($job['volumes'] ?? null) ? $job['volumes'] : [];
+        $feature = match (true) {
+            $kind === 'deploy' && self::hasReadOnlyVolume($volumes) => 'read_only_volumes',
+            in_array($kind, ['deploy', 'scale'], true) && ($job['shared_storage'] ?? false) === true => 'shared_storage',
+            $kind === 'retire' && ($job['rollback'] ?? false) === true => 'coordinated_rollout',
+            $kind === 'upstreams' && ($job['edge'] ?? false) === true => 'multi_entry',
+            default => null,
+        };
+
+        return $feature === null ? null : self::featureRefusal($machine, $feature);
+    }
+
+    /** @param  array<mixed>  $volumes  a deploy's volumes */
+    public static function hasReadOnlyVolume(array $volumes): bool
+    {
+        return collect($volumes)->contains(fn (mixed $v) => is_array($v) && ($v['read_only'] ?? false) === true);
     }
 
     /** Whether the daemon runs an app as several copies (the scale job). */
